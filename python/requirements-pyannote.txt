@@ -1,0 +1,2 @@
+# Optional speaker diarization backend (requires accepting gated model licenses on Hugging Face + HF_TOKEN)
+pyannote.audio>=3.1.1
