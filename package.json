@@ -3,6 +3,14 @@
   "version": "0.1.0",
   "description": "Local speech-to-text, speaker diarization (GigaAM-v4), and meeting summary center for bb",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/torquemada163/bb-gigaam-transcription-plugin.git"
+  },
+  "homepage": "https://github.com/torquemada163/bb-gigaam-transcription-plugin#readme",
+  "bugs": {
+    "url": "https://github.com/torquemada163/bb-gigaam-transcription-plugin/issues"
+  },
   "type": "module",
   "engines": {
     "bb": ">=0.50",

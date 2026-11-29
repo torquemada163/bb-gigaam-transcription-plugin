@@ -1,5 +1,7 @@
 # STT Center for bb
 
+[![CI](https://github.com/torquemada163/bb-gigaam-transcription-plugin/actions/workflows/check.yml/badge.svg)](https://github.com/torquemada163/bb-gigaam-transcription-plugin/actions/workflows/check.yml)
+[![Release](https://img.shields.io/github/v/release/torquemada163/bb-gigaam-transcription-plugin)](https://github.com/torquemada163/bb-gigaam-transcription-plugin/releases)
 [![bb](https://img.shields.io/badge/bb-0.50%2B-6366f1)](https://getbb.app)
 [![Model: GigaAM-v4](https://img.shields.io/badge/ASR-ai--sage%2FGigaAM--v4-10b981)](https://huggingface.co/ai-sage/GigaAM-v4)
 [![UI: EN / RU](https://img.shields.io/badge/UI-EN%20%2F%20RU-0ea5e9)](#bilingual-ui)
@@ -14,7 +16,7 @@ Powered by [`ai-sage/GigaAM-v4`](https://huggingface.co/ai-sage/GigaAM-v4) (MIT)
 ## What you get
 
 - **STT Center in bb's left navigation rail** — full workspace with live job progress badges and a built-in **English / Russian (`EN` / `RU`)** UI toggle.
-- **Recordings Storage Manager** — store audio/video files on disk (`.wav`, `.mp3`, `.m4a`, `.ogg`, `.opus`, `.flac`, `.mp4`, `.mov`, `.mkv`, `.webm`) without immediately transcribing, play them back inline, rename, or delete safely.
+- **Recordings Storage Manager & Auto-Indexing** — store audio/video files on disk (`.wav`, `.mp3`, `.m4a`, `.aac`, `.ogg`, `.opus`, `.flac`, `.mp4`, `.mov`, `.mkv`, `.webm`), automatically index recordings saved directly into the storage folder by external apps (e.g. OBS), play them back inline, rename, or delete safely.
 - **Transcriptions Manager** — create transcriptions from an existing stored recording or a local file on disk (copied automatically into storage), track date, title, speaker count, search across transcripts and commitments, edit inline, or re-run anytime.
 - **Speaker Diarization & Renaming** — separates speakers automatically (with optional speaker-count hints) and lets you rename `SPEAKER_00` → real participant names across every turn.
 - **Structured Summaries, Agreements & Promises** — generates an executive summary plus a dedicated **Agreements & Promises** block highlighting *who agreed / promised what to whom*, optional due dates, completion checkboxes, and one-click jump to the exact timestamp in the built-in audio player.
@@ -30,10 +32,10 @@ Powered by [`ai-sage/GigaAM-v4`](https://huggingface.co/ai-sage/GigaAM-v4) (MIT)
 bb plugin install . --yes
 ```
 
-### From Git (once hosted on GitHub)
+### From GitHub
 
 ```sh
-bb plugin install <your-github-repo-url>
+bb plugin install https://github.com/torquemada163/bb-gigaam-transcription-plugin
 ```
 
 BB installs runtime dependencies and builds the plugin automatically.
@@ -62,7 +64,9 @@ bb stt doctor
 bb stt list --limit 20
 bb stt show <transcription-id> --locale ru
 bb stt recordings
+bb stt scan
 bb stt add /path/to/meeting.m4a --title "Weekly Sync" --date 2026-11-28 --speakers 3 --transcribe
+bb stt config
 ```
 
 ## License

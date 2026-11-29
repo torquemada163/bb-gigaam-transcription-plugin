@@ -34,7 +34,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: npm ci --ignore-scripts
+      - run: npm ci
+      - run: npm install -g bb-app@0.50.1
       - run: npm run typecheck
       - run: npm test
       - run: python3 -m py_compile python/stt_worker.py

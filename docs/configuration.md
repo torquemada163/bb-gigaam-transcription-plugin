@@ -12,7 +12,7 @@ bb stt config --set <key>=<value>
 | Key | Default | Description |
 | --- | --- | --- |
 | `uiLanguage` | `auto` | Interface language: `auto` (browser locale), `en`, or `ru`. |
-| `storageDir` | `""` | Absolute directory where recordings are stored. Blank defaults to `<bbDataDir>/plugins/stt-center/recordings`. |
+| `storageDir` | `""` | Absolute directory where recordings are stored and automatically indexed (files placed there externally, e.g. by OBS, appear automatically). Blank defaults to `<bbDataDir>/plugins/stt-center/recordings`. |
 | `device` | `auto` | Compute device: `auto` (`cuda` → `mps` → `cpu`), `mps`, `cuda`, `cpu`, or `onnx`. |
 | `gigaamRevision` | `rnnt` | `ai-sage/GigaAM-v4` revision: `rnnt` (dual-head `e2e` with punctuation, recommended) or `ctc` (faster). |
 | `diarizationEngine` | `sherpa-onnx` | `sherpa-onnx` (ungated, default), `pyannote` (requires `hfToken` and accepted HF terms), or `none`. |
