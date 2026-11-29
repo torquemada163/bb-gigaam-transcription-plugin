@@ -105,6 +105,15 @@ export const sttRpcContract = defineRpcContract({
     input: z.object({ query: z.string().optional() }).strict(),
     output: z.object({ recordings: z.array(recordingSchema) }),
   },
+  scanStorage: {
+    input: z.null(),
+    output: z.object({
+      added: z.number().int().nonnegative(),
+      updated: z.number().int().nonnegative(),
+      totalOnDisk: z.number().int().nonnegative(),
+      skipped: z.number().int().nonnegative(),
+    }),
+  },
   pickLocalFile: {
     input: z.null(),
     output: z.object({

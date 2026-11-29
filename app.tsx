@@ -167,6 +167,8 @@ function SttCenterPage({ subPath }: { subPath: string }) {
   const pluginId = experimental_usePluginId();
 
   const [uiLangPref, setUiLangPref] = useState<string | undefined>(undefined);
+  const [storageDir, setStorageDir] = useState<string>("");
+  const [scanningStorage, setScanningStorage] = useState(false);
 
   const locale = resolveLocale(uiLangPref);
   const t = useCallback(
@@ -216,6 +218,7 @@ function SttCenterPage({ subPath }: { subPath: string }) {
         rpc.call("listJobs", { limit: 30 }),
       ]);
       setUiLangPref(overview.uiLanguage);
+      setStorageDir(overview.storageDir);
       setTranscriptions(trRes.transcriptions);
       setRecordings(recRes.recordings);
       setJobs(jobsRes.jobs);
@@ -255,6 +258,33 @@ function SttCenterPage({ subPath }: { subPath: string }) {
     navigate.toPluginPanel("stt", {
       subPath: `transcriptions/${id}`,
     });
+  }
+
+  async function handleScanStorage() {
+    setScanningStorage(true);
+    try {
+      const res = await rpc.call("scanStorage");
+      if (res.added > 0) {
+        toast.success(t("scanStorageAdded", { added: res.added }));
+      } else if (res.updated > 0) {
+        toast.success(t("scanStorageUpdated", { updated: res.updated }));
+      } else {
+        toast.info(t("scanStorageNoChanges", { total: res.totalOnDisk }));
+      }
+      setRefreshTick((n) => n + 1);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setScanningStorage(false);
+    }
+  }
+
+  async function handleOpenStorageFolder() {
+    try {
+      await rpc.call("openStorageDirectory");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    }
   }
 
   async function handleDeleteRecording(rec: Recording) {
@@ -519,18 +549,52 @@ function SttCenterPage({ subPath }: { subPath: string }) {
         ) : route.tab === "recordings" ? (
           /* Recordings Storage Manager */
           <div className="space-y-4">
-            <div className="relative max-w-md">
-              <Icon
-                name="Search"
-                className="pointer-events-none absolute left-2.5 top-2.5 size-4 text-muted-foreground"
-              />
-              <Input
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder={t("searchPlaceholder")}
-                className="pl-8"
-              />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="relative min-w-56 flex-1 max-w-md">
+                <Icon
+                  name="Search"
+                  className="pointer-events-none absolute left-2.5 top-2.5 size-4 text-muted-foreground"
+                />
+                <Input
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder={t("searchPlaceholder")}
+                  className="pl-8"
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={scanningStorage}
+                  onClick={() => void handleScanStorage()}
+                >
+                  <Icon
+                    name="RefreshCw"
+                    className={cn(
+                      "mr-1.5 size-3.5",
+                      scanningStorage && "animate-spin",
+                    )}
+                  />
+                  {scanningStorage ? t("scanningStorage") : t("scanStorage")}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void handleOpenStorageFolder()}
+                >
+                  <Icon name="FolderOpen" className="mr-1.5 size-3.5" />
+                  {t("openStorageFolder")}
+                </Button>
+              </div>
             </div>
+
+            {storageDir && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/60 bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+                <span className="truncate font-mono">{storageDir}</span>
+                <span>{t("autoIndexHint")}</span>
+              </div>
+            )}
 
             {recordings.length === 0 ? (
               <div className="rounded-lg border border-dashed border-border px-6 py-12 text-center">
@@ -541,14 +605,27 @@ function SttCenterPage({ subPath }: { subPath: string }) {
                 <p className="text-sm text-muted-foreground">
                   {t("emptyRecordings")}
                 </p>
-                <Button
-                  size="sm"
-                  className="mt-4"
-                  onClick={() => setAddRecOpen(true)}
-                >
-                  <Icon name="Upload" className="mr-1.5 size-4" />
-                  {t("addRecording")}
-                </Button>
+                <div className="mt-4 flex flex-wrap justify-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={scanningStorage}
+                    onClick={() => void handleScanStorage()}
+                  >
+                    <Icon
+                      name="RefreshCw"
+                      className={cn(
+                        "mr-1.5 size-4",
+                        scanningStorage && "animate-spin",
+                      )}
+                    />
+                    {scanningStorage ? t("scanningStorage") : t("scanStorage")}
+                  </Button>
+                  <Button size="sm" onClick={() => setAddRecOpen(true)}>
+                    <Icon name="Upload" className="mr-1.5 size-4" />
+                    {t("addRecording")}
+                  </Button>
+                </div>
               </div>
             ) : (
               <div className="space-y-2.5">
@@ -566,7 +643,7 @@ function SttCenterPage({ subPath }: { subPath: string }) {
                               </span>
                               {rec.fileExists === false && (
                                 <span className="rounded bg-destructive/15 px-1.5 py-0.5 text-[11px] text-destructive">
-                                  {t("missing")}
+                                  {t("fileMissing")}
                                 </span>
                               )}
                             </div>

@@ -27,6 +27,7 @@ import {
   RecordingStorage,
   resolvePluginDataDir,
 } from "./src/storage.ts";
+import { StorageIndexer } from "./src/storage-sync.ts";
 import { generateMeetingSummary } from "./src/summarizer.ts";
 import {
   STT_REALTIME_CHANNEL,
@@ -110,6 +111,17 @@ export default async function plugin(bb: BbPluginApi) {
   async function readSettings(): Promise<SttSettingsValues> {
     return settingsStore.get();
   }
+
+  const indexer = new StorageIndexer({
+    repo,
+    storage,
+    probeDuration: async (filePath) => {
+      const settings = await readSettings();
+      return runner.probeDuration(filePath, settings);
+    },
+    onChanged: () => publishEvent({ type: "data-changed" }),
+    onWarn: (msg) => bb.log.warn(msg),
+  });
 
   async function buildSettingsSnapshot(): Promise<SttSettingsSnapshot> {
     const [pub, secretStatus] = await Promise.all([
@@ -384,6 +396,36 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
+  bb.background.service("stt-storage-watcher", {
+    async start(signal) {
+      const onAbort = () => indexer.dispose();
+      signal.addEventListener("abort", onAbort, { once: true });
+      try {
+        const settings = await readSettings();
+        indexer.watch(settings.storageDir);
+        const res = await indexer.sync(settings.storageDir, {
+          probeMissingDuration: true,
+        });
+        if (res.added > 0 || res.updated > 0) {
+          bb.log.info(
+            `Indexed storage directory: added=${res.added}, updated=${res.updated}, total=${res.totalOnDisk}`,
+          );
+        }
+        // Keep service alive until shutdown; watcher handles fs events with debounce.
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) {
+            resolve();
+            return;
+          }
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+      } finally {
+        signal.removeEventListener("abort", onAbort);
+        indexer.dispose();
+      }
+    },
+  });
+
   // ---- HTTP Audio Streaming (Range-capable for built-in player) ----
 
   bb.http.route("GET", "/audio", async (c) => {
@@ -451,6 +493,10 @@ export default async function plugin(bb: BbPluginApi) {
   bb.rpc.register(sttRpcContract, {
     async getOverview() {
       const settings = await readSettings();
+      indexer.watch(settings.storageDir);
+      await indexer
+        .sync(settings.storageDir, { onlyIfStaleMs: 5000 })
+        .catch(() => undefined);
       return {
         activeJobCount: repo.countActiveJobs(),
         recordingCount: repo.listRecordings().length,
@@ -476,6 +522,13 @@ export default async function plugin(bb: BbPluginApi) {
           code: "invalid",
           message: err instanceof Error ? err.message : String(err),
         });
+      }
+      if (patch.storageDir !== undefined) {
+        const next = await readSettings();
+        indexer.watch(next.storageDir);
+        await indexer
+          .sync(next.storageDir, { probeMissingDuration: true })
+          .catch(() => undefined);
       }
       publishEvent({ type: "data-changed" });
       return buildSettingsSnapshot();
@@ -569,10 +622,20 @@ export default async function plugin(bb: BbPluginApi) {
 
     async listRecordings({ query }) {
       const settings = await readSettings();
+      indexer.watch(settings.storageDir);
+      await indexer
+        .sync(settings.storageDir, { onlyIfStaleMs: 1500 })
+        .catch(() => undefined);
       const recs = repo
         .listRecordings(query)
         .map((r) => hydrateRecording(r, settings.storageDir));
       return { recordings: recs };
+    },
+
+    async scanStorage() {
+      const settings = await readSettings();
+      indexer.watch(settings.storageDir);
+      return indexer.sync(settings.storageDir, { probeMissingDuration: true });
     },
 
     async pickLocalFile() {
@@ -593,22 +656,37 @@ export default async function plugin(bb: BbPluginApi) {
           message: err instanceof Error ? err.message : String(err),
         });
       }
-      const durationSec = await runner.probeDuration(
-        stored.absolutePath,
-        settings,
-      );
-      const rec = repo.createRecording({
-        title: title?.trim() || defaultTitleFromFilename(stored.originalFilename),
-        originalFilename: stored.originalFilename,
-        storedFilename: stored.storedFilename,
-        mimeType: stored.mimeType,
-        sizeBytes: stored.sizeBytes,
-        durationSec,
-        sha256: stored.sha256,
-        notes: notes ?? "",
-      });
-      publishEvent({ type: "data-changed" });
-      return hydrateRecording(rec, settings.storageDir);
+      indexer.markInFlight(stored.storedFilename);
+      try {
+        const durationSec = await runner.probeDuration(
+          stored.absolutePath,
+          settings,
+        );
+        const existing = repo.getRecordingByStoredFilename(stored.storedFilename);
+        const rec = existing
+          ? repo.updateRecording(existing.id, {
+              ...(title?.trim() ? { title: title.trim() } : {}),
+              ...(notes !== undefined ? { notes } : {}),
+              sizeBytes: stored.sizeBytes,
+              sha256: stored.sha256,
+              durationSec: durationSec ?? existing.durationSec,
+            })!
+          : repo.createRecording({
+              title:
+                title?.trim() || defaultTitleFromFilename(stored.originalFilename),
+              originalFilename: stored.originalFilename,
+              storedFilename: stored.storedFilename,
+              mimeType: stored.mimeType,
+              sizeBytes: stored.sizeBytes,
+              durationSec,
+              sha256: stored.sha256,
+              notes: notes ?? "",
+            });
+        publishEvent({ type: "data-changed" });
+        return hydrateRecording(rec, settings.storageDir);
+      } finally {
+        indexer.unmarkInFlight(stored.storedFilename);
+      }
     },
 
     initUpload({ filename, mimeType, sizeBytes }) {
@@ -644,22 +722,28 @@ export default async function plugin(bb: BbPluginApi) {
           message: err instanceof Error ? err.message : String(err),
         });
       }
-      const durationSec = await runner.probeDuration(
-        stored.absolutePath,
-        settings,
-      );
-      const rec = repo.createRecording({
-        title: title?.trim() || defaultTitleFromFilename(stored.originalFilename),
-        originalFilename: stored.originalFilename,
-        storedFilename: stored.storedFilename,
-        mimeType: stored.mimeType,
-        sizeBytes: stored.sizeBytes,
-        durationSec,
-        sha256: stored.sha256,
-        notes: notes ?? "",
-      });
-      publishEvent({ type: "data-changed" });
-      return hydrateRecording(rec, settings.storageDir);
+      indexer.markInFlight(stored.storedFilename);
+      try {
+        const durationSec = await runner.probeDuration(
+          stored.absolutePath,
+          settings,
+        );
+        const rec = repo.createRecording({
+          title:
+            title?.trim() || defaultTitleFromFilename(stored.originalFilename),
+          originalFilename: stored.originalFilename,
+          storedFilename: stored.storedFilename,
+          mimeType: stored.mimeType,
+          sizeBytes: stored.sizeBytes,
+          durationSec,
+          sha256: stored.sha256,
+          notes: notes ?? "",
+        });
+        publishEvent({ type: "data-changed" });
+        return hydrateRecording(rec, settings.storageDir);
+      } finally {
+        indexer.unmarkInFlight(stored.storedFilename);
+      }
     },
 
     abortUpload({ uploadId }) {
@@ -987,12 +1071,15 @@ export default async function plugin(bb: BbPluginApi) {
         }),
 
         recordings: cliCommand({
-          summary: "List recordings stored on disk",
+          summary: "List recordings stored on disk (syncs new files in storage folder)",
           options: {
             json: { type: "boolean", description: "Emit JSON output" },
           },
           async run({ options }) {
             const settings = await readSettings();
+            await indexer.sync(settings.storageDir, {
+              probeMissingDuration: true,
+            });
             const recs = repo
               .listRecordings()
               .map((r) => hydrateRecording(r, settings.storageDir));
@@ -1004,9 +1091,41 @@ export default async function plugin(bb: BbPluginApi) {
             }
             const lines = recs.map(
               (r) =>
-                `${r.id}  ${r.title}  (${(r.sizeBytes / (1024 * 1024)).toFixed(1)} MB, transcripts=${r.transcriptionCount ?? 0})`,
+                `${r.id}  ${r.title}  (${(r.sizeBytes / (1024 * 1024)).toFixed(1)} MB, transcripts=${r.transcriptionCount ?? 0}${r.fileExists === false ? ", missing" : ""})`,
             );
             return { exitCode: 0, stdout: lines.join("\n") + "\n" };
+          },
+        }),
+
+        scan: cliCommand({
+          summary: "Scan the storage folder and index audio/video files added externally",
+          options: {
+            json: { type: "boolean", description: "Emit JSON output" },
+          },
+          async run({ options }) {
+            const settings = await readSettings();
+            const result = await indexer.sync(settings.storageDir, {
+              probeMissingDuration: true,
+            });
+            if (options.json) {
+              return {
+                exitCode: 0,
+                stdout:
+                  JSON.stringify(
+                    {
+                      storageDir: storage.resolveStorageDir(settings.storageDir),
+                      ...result,
+                    },
+                    null,
+                    2,
+                  ) + "\n",
+              };
+            }
+            const dir = storage.resolveStorageDir(settings.storageDir);
+            return {
+              exitCode: 0,
+              stdout: `Scanned ${dir}: added=${result.added}, updated=${result.updated}, total=${result.totalOnDisk}\n`,
+            };
           },
         }),
 
@@ -1033,22 +1152,39 @@ export default async function plugin(bb: BbPluginApi) {
               positionals.path,
               settings.storageDir,
             );
-            const durationSec = await runner.probeDuration(
-              stored.absolutePath,
-              settings,
-            );
-            const title =
-              options.title?.trim() ||
-              defaultTitleFromFilename(stored.originalFilename);
-            const rec = repo.createRecording({
-              title,
-              originalFilename: stored.originalFilename,
-              storedFilename: stored.storedFilename,
-              mimeType: stored.mimeType,
-              sizeBytes: stored.sizeBytes,
-              durationSec,
-              sha256: stored.sha256,
-            });
+            indexer.markInFlight(stored.storedFilename);
+            let rec: Recording;
+            try {
+              const durationSec = await runner.probeDuration(
+                stored.absolutePath,
+                settings,
+              );
+              const title =
+                options.title?.trim() ||
+                defaultTitleFromFilename(stored.originalFilename);
+              const existing = repo.getRecordingByStoredFilename(
+                stored.storedFilename,
+              );
+              rec = existing
+                ? repo.updateRecording(existing.id, {
+                    ...(options.title?.trim() ? { title } : {}),
+                    sizeBytes: stored.sizeBytes,
+                    sha256: stored.sha256,
+                    durationSec: durationSec ?? existing.durationSec,
+                  })!
+                : repo.createRecording({
+                    title,
+                    originalFilename: stored.originalFilename,
+                    storedFilename: stored.storedFilename,
+                    mimeType: stored.mimeType,
+                    sizeBytes: stored.sizeBytes,
+                    durationSec,
+                    sha256: stored.sha256,
+                  });
+            } finally {
+              indexer.unmarkInFlight(stored.storedFilename);
+            }
+            const title = options.title?.trim() || rec.title;
             let createdTr = null;
             if (options.transcribe) {
               const meetingDate =
@@ -1118,6 +1254,13 @@ export default async function plugin(bb: BbPluginApi) {
                   { code: "invalid" },
                 );
               }
+              if (key === "storageDir") {
+                const next = await readSettings();
+                indexer.watch(next.storageDir);
+                await indexer
+                  .sync(next.storageDir, { probeMissingDuration: true })
+                  .catch(() => undefined);
+              }
               publishEvent({ type: "data-changed" });
             }
             const snap = await buildSettingsSnapshot();
@@ -1153,6 +1296,7 @@ export default async function plugin(bb: BbPluginApi) {
       ctrl.abort();
     }
     activeJobControllers.clear();
+    indexer.dispose();
     runner.dispose();
     storage.dispose();
   });

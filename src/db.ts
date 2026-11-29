@@ -86,6 +86,8 @@ export const STT_MIGRATIONS: string[] = [
   );
   CREATE INDEX IF NOT EXISTS idx_jobs_status_created
     ON jobs(status, created_at);`,
+  `CREATE INDEX IF NOT EXISTS idx_recordings_stored_filename
+    ON recordings(stored_filename);`,
 ];
 
 function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
@@ -329,9 +331,10 @@ export class SttRepository {
     durationSec?: number | null;
     sha256?: string;
     notes?: string;
+    createdAt?: string;
   }): Recording {
     const id = input.id ?? `rec_${randomUUID().slice(0, 12)}`;
-    const now = new Date().toISOString();
+    const createdAt = input.createdAt ?? new Date().toISOString();
     this.db
       .prepare(
         `INSERT INTO recordings
@@ -348,7 +351,7 @@ export class SttRepository {
         input.durationSec ?? null,
         input.sha256 ?? "",
         input.notes ?? "",
-        now,
+        createdAt,
       );
     return this.getRecording(id)!;
   }
@@ -362,6 +365,20 @@ export class SttRepository {
          WHERE r.id = ?`,
       )
       .get(id) as RecordingRow | undefined;
+    return row ? this.mapRecording(row) : null;
+  }
+
+  getRecordingByStoredFilename(storedFilename: string): Recording | null {
+    const row = this.db
+      .prepare(
+        `SELECT r.*,
+                (SELECT COUNT(*) FROM transcriptions t WHERE t.recording_id = r.id) AS transcription_count
+         FROM recordings r
+         WHERE r.stored_filename = ?
+         ORDER BY r.created_at DESC
+         LIMIT 1`,
+      )
+      .get(storedFilename) as RecordingRow | undefined;
     return row ? this.mapRecording(row) : null;
   }
 
@@ -392,20 +409,28 @@ export class SttRepository {
 
   updateRecording(
     id: string,
-    patch: { title?: string; notes?: string; durationSec?: number | null },
+    patch: {
+      title?: string;
+      notes?: string;
+      durationSec?: number | null;
+      sizeBytes?: number;
+      sha256?: string;
+    },
   ): Recording | null {
     const current = this.getRecording(id);
     if (!current) return null;
     this.db
       .prepare(
         `UPDATE recordings
-         SET title = ?, notes = ?, duration_sec = ?
+         SET title = ?, notes = ?, duration_sec = ?, size_bytes = ?, sha256 = ?
          WHERE id = ?`,
       )
       .run(
         patch.title ?? current.title,
         patch.notes ?? current.notes,
         patch.durationSec === undefined ? current.durationSec : patch.durationSec,
+        patch.sizeBytes === undefined ? current.sizeBytes : patch.sizeBytes,
+        patch.sha256 === undefined ? current.sha256 : patch.sha256,
         id,
       );
     return this.getRecording(id);

@@ -12,7 +12,8 @@ STT Center provides a local speech-to-text, speaker diarization, and meeting ana
 - `bb stt doctor [--json]` — Inspect Python venv, GPU/MPS/CPU accelerators, `ffmpeg`/`imageio-ffmpeg`, `hf` CLI, `ai-sage/GigaAM-v4`, and diarization models.
 - `bb stt list [--query <text>] [--limit <1-200>] [--json]` — List transcriptions with status, segment counts, and agreement counts.
 - `bb stt show <transcription-id> [--locale en|ru] [--json]` — Print a transcription's Markdown summary, agreements/promises, and speaker-attributed transcript.
-- `bb stt recordings [--json]` — List audio/video files stored in the STT Center media library.
+- `bb stt recordings [--json]` — Sync and list audio/video files stored in the STT Center media library.
+- `bb stt scan [--json]` — Scan the configured storage folder and index audio/video files placed there externally (e.g. by OBS).
 - `bb stt add <path> [--title <title>] [--date YYYY-MM-DD] [--speakers <1-30>] [--transcribe] [--json]` — Copy a local audio/video file into managed storage and optionally queue transcription + summary.
 - `bb stt config [--set <key=value>] [--json]` — Inspect or update STT Center settings (secret values are never printed).
 

@@ -8,7 +8,7 @@ import {
   statSync,
   unlinkSync,
 } from "node:fs";
-import { rename, stat, unlink } from "node:fs/promises";
+import { readdir, rename, stat, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -76,6 +76,28 @@ export interface StoredFileResult {
   mimeType: string;
   sizeBytes: number;
   sha256: string;
+}
+
+export interface DiscoveredStorageFile {
+  filename: string;
+  absolutePath: string;
+  mimeType: string;
+  sizeBytes: number;
+  mtimeMs: number;
+  createdAt: string;
+}
+
+export async function computeFileSha256(filePath: string): Promise<string> {
+  const hash = createHash("sha256");
+  await new Promise<void>((resolve, reject) => {
+    const reader = createReadStream(filePath);
+    reader.on("data", (chunk: string | Buffer) => {
+      hash.update(chunk);
+    });
+    reader.on("error", reject);
+    reader.on("end", resolve);
+  });
+  return hash.digest("hex");
 }
 
 interface PendingUpload {
@@ -149,25 +171,44 @@ export class RecordingStorage {
     }
 
     const storageDir = this.resolveStorageDir(configuredDir);
+    if (path.dirname(resolvedSource) === storageDir) {
+      const sha256 = await computeFileSha256(resolvedSource);
+      return {
+        originalFilename,
+        storedFilename: originalFilename,
+        absolutePath: resolvedSource,
+        mimeType: inferMimeType(originalFilename),
+        sizeBytes: info.size,
+        sha256,
+      };
+    }
+
     const storedFilename = sanitizeStoredBasename(originalFilename);
     const destPath = path.join(storageDir, storedFilename);
+    const tempDestPath = path.join(storageDir, `.importing_${randomUUID().slice(0, 8)}.part`);
 
     const hash = createHash("sha256");
     let sizeBytes = 0;
 
-    await new Promise<void>((resolve, reject) => {
-      const reader = createReadStream(resolvedSource);
-      const writer = createWriteStream(destPath);
-      reader.on("data", (chunk: string | Buffer) => {
-        const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-        sizeBytes += buf.length;
-        hash.update(buf);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const reader = createReadStream(resolvedSource);
+        const writer = createWriteStream(tempDestPath);
+        reader.on("data", (chunk: string | Buffer) => {
+          const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+          sizeBytes += buf.length;
+          hash.update(buf);
+        });
+        reader.on("error", reject);
+        writer.on("error", reject);
+        writer.on("finish", resolve);
+        reader.pipe(writer);
       });
-      reader.on("error", reject);
-      writer.on("error", reject);
-      writer.on("finish", resolve);
-      reader.pipe(writer);
-    });
+      await rename(tempDestPath, destPath);
+    } catch (err) {
+      await unlink(tempDestPath).catch(() => undefined);
+      throw err;
+    }
 
     return {
       originalFilename,
@@ -301,6 +342,51 @@ export class RecordingStorage {
     const info = statSync(full);
     if (!info.isFile()) return null;
     return { absolutePath: full, sizeBytes: info.size };
+  }
+
+  async listSupportedFilesOnDisk(
+    configuredDir?: string,
+  ): Promise<DiscoveredStorageFile[]> {
+    const root = this.resolveStorageDir(configuredDir);
+    let entries;
+    try {
+      entries = await readdir(root, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+
+    const results: DiscoveredStorageFile[] = [];
+    for (const entry of entries) {
+      const name = entry.name;
+      if (!name || name.startsWith(".") || path.basename(name) !== name) {
+        continue;
+      }
+      if (!isSupportedMediaFile(name)) {
+        continue;
+      }
+      if (!entry.isFile() && !entry.isSymbolicLink()) {
+        continue;
+      }
+      const absolutePath = path.join(root, name);
+      try {
+        const info = await stat(absolutePath);
+        if (!info.isFile() || info.size <= 0) {
+          continue;
+        }
+        const mtimeMs = Number.isFinite(info.mtimeMs) ? info.mtimeMs : Date.now();
+        results.push({
+          filename: name,
+          absolutePath,
+          mimeType: inferMimeType(name),
+          sizeBytes: info.size,
+          mtimeMs,
+          createdAt: new Date(mtimeMs).toISOString(),
+        });
+      } catch {
+        // File may have been removed or moved while scanning
+      }
+    }
+    return results;
   }
 
   dispose(): void {
