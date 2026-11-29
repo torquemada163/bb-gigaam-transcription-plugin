@@ -8,7 +8,7 @@ import {
   PluginCliError,
   type BbPluginApi,
 } from "@get-bb/plugin-sdk";
-import { sttRpcContract } from "./src/contract.ts";
+import { sttRpcContract, type SttSettingsSnapshot } from "./src/contract.ts";
 import {
   formatTranscriptionMarkdown,
   STT_MIGRATIONS,
@@ -16,8 +16,13 @@ import {
   type SttJobRecord,
 } from "./src/db.ts";
 import { PythonWorkerRunner } from "./src/python-runner.ts";
-import { defineSttSettings, type SttSettingsValues } from "./src/settings.ts";
 import {
+  createSttSettingsStore,
+  type SttSettingsValues,
+} from "./src/settings.ts";
+import {
+  openDirectoryInFileManager,
+  pickLocalDirectory,
   pickLocalMediaFile,
   RecordingStorage,
   resolvePluginDataDir,
@@ -30,6 +35,7 @@ import {
 } from "./src/types.ts";
 
 export { sttRpcContract };
+export type { SttSettingsSnapshot };
 export type * from "./src/types.ts";
 
 function defaultTitleFromFilename(filename: string): string {
@@ -74,11 +80,11 @@ export default async function plugin(bb: BbPluginApi) {
     bb.log.warn(`Recovered ${recovered} interrupted STT job(s) from prior run`);
   }
 
-  const settingsHandle = defineSttSettings(bb);
   const pluginDataDir = resolvePluginDataDir(
     bb.server.experimental_dataDir,
     bb.pluginId,
   );
+  const settingsStore = createSttSettingsStore(bb, pluginDataDir);
   const storage = new RecordingStorage(pluginDataDir);
   const runner = new PythonWorkerRunner(pluginDataDir);
 
@@ -102,26 +108,21 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function readSettings(): Promise<SttSettingsValues> {
-    const raw = await settingsHandle.get();
+    return settingsStore.get();
+  }
+
+  async function buildSettingsSnapshot(): Promise<SttSettingsSnapshot> {
+    const [pub, secretStatus] = await Promise.all([
+      settingsStore.getPublic(),
+      settingsStore.getSecretStatus(),
+    ]);
     return {
-      uiLanguage: raw.uiLanguage as SttSettingsValues["uiLanguage"],
-      storageDir: raw.storageDir,
-      device: raw.device as SttSettingsValues["device"],
-      gigaamRevision: raw.gigaamRevision as SttSettingsValues["gigaamRevision"],
-      diarizationEngine:
-        raw.diarizationEngine as SttSettingsValues["diarizationEngine"],
-      downloadMethod: raw.downloadMethod as SttSettingsValues["downloadMethod"],
-      hfToken: raw.hfToken,
-      hfEndpoint: raw.hfEndpoint,
-      summaryProviderMode:
-        raw.summaryProviderMode as SttSettingsValues["summaryProviderMode"],
-      summaryBbProvider: raw.summaryBbProvider,
-      summaryBbModel: raw.summaryBbModel,
-      summaryApiBaseUrl: raw.summaryApiBaseUrl,
-      summaryApiKey: raw.summaryApiKey,
-      summaryApiModel: raw.summaryApiModel,
-      summaryLanguage:
-        raw.summaryLanguage as SttSettingsValues["summaryLanguage"],
+      ...pub,
+      resolvedStorageDir: storage.resolveStorageDir(pub.storageDir),
+      defaultStorageDir: storage.getDefaultStorageDir(),
+      hasHfToken: secretStatus.hasHfToken,
+      hasSummaryApiKey: secretStatus.hasSummaryApiKey,
+      platform: process.platform,
     };
   }
 
@@ -463,8 +464,38 @@ export default async function plugin(bb: BbPluginApi) {
       };
     },
 
+    async getSettings() {
+      return buildSettingsSnapshot();
+    },
+
+    async updateSettings(patch) {
+      try {
+        await settingsStore.update(patch);
+      } catch (err) {
+        throw new experimental_PluginRpcRefusal({
+          code: "invalid",
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+      publishEvent({ type: "data-changed" });
+      return buildSettingsSnapshot();
+    },
+
+    async pickStorageDirectory({ prompt }) {
+      const settings = await readSettings();
+      const currentDir = storage.resolveStorageDir(settings.storageDir);
+      return pickLocalDirectory(currentDir, prompt);
+    },
+
+    async openStorageDirectory() {
+      const settings = await readSettings();
+      const dir = storage.resolveStorageDir(settings.storageDir);
+      const { opened } = await openDirectoryInFileManager(dir);
+      return { opened, path: dir };
+    },
+
     async setUiLanguage({ language }) {
-      await settingsHandle.experimental_set({ uiLanguage: language });
+      await settingsStore.update({ uiLanguage: language });
       publishEvent({ type: "data-changed" });
       return { uiLanguage: language };
     },
@@ -1055,6 +1086,62 @@ export default async function plugin(bb: BbPluginApi) {
                 ? `Added recording ${rec.id} and queued transcription ${createdTr.id}.\n`
                 : `Added recording ${rec.id} (${rec.title}).\n`,
             };
+          },
+        }),
+
+        config: cliCommand({
+          summary: "Inspect or update STT Center settings",
+          options: {
+            set: {
+              type: "string",
+              description: "Update a setting as key=value (e.g. device=mps, summaryLanguage=ru)",
+            },
+            json: { type: "boolean", description: "Emit JSON output" },
+          },
+          async run({ options }) {
+            if (options.set) {
+              const eqIdx = options.set.indexOf("=");
+              if (eqIdx <= 0) {
+                throw new PluginCliError("Expected --set key=value", {
+                  code: "invalid",
+                });
+              }
+              const key = options.set.slice(0, eqIdx).trim();
+              const value = options.set.slice(eqIdx + 1);
+              try {
+                await settingsStore.update({ [key]: value } as Parameters<
+                  typeof settingsStore.update
+                >[0]);
+              } catch (err) {
+                throw new PluginCliError(
+                  err instanceof Error ? err.message : String(err),
+                  { code: "invalid" },
+                );
+              }
+              publishEvent({ type: "data-changed" });
+            }
+            const snap = await buildSettingsSnapshot();
+            if (options.json) {
+              return { exitCode: 0, stdout: JSON.stringify(snap, null, 2) + "\n" };
+            }
+            const lines = [
+              `uiLanguage:           ${snap.uiLanguage}`,
+              `storageDir:           ${snap.resolvedStorageDir}${snap.storageDir ? " (custom)" : " (default)"}`,
+              `device:               ${snap.device}`,
+              `gigaamRevision:       ${snap.gigaamRevision}`,
+              `diarizationEngine:    ${snap.diarizationEngine}`,
+              `downloadMethod:       ${snap.downloadMethod}`,
+              `hfEndpoint:           ${snap.hfEndpoint || "(default)"}`,
+              `hfToken:              ${snap.hasHfToken ? "[set]" : "[not set]"}`,
+              `summaryProviderMode:  ${snap.summaryProviderMode}`,
+              `summaryBbProvider:    ${snap.summaryBbProvider || "(auto)"}`,
+              `summaryBbModel:       ${snap.summaryBbModel || "(default)"}`,
+              `summaryApiBaseUrl:    ${snap.summaryApiBaseUrl || "(not set)"}`,
+              `summaryApiKey:        ${snap.hasSummaryApiKey ? "[set]" : "[not set]"}`,
+              `summaryApiModel:      ${snap.summaryApiModel || "(not set)"}`,
+              `summaryLanguage:      ${snap.summaryLanguage}`,
+            ];
+            return { exitCode: 0, stdout: lines.join("\n") + "\n" };
           },
         }),
       },

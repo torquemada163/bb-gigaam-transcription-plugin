@@ -99,6 +99,10 @@ export class RecordingStorage {
     this.tempRoot = path.join(pluginDataDir, "tmp");
   }
 
+  getDefaultStorageDir(): string {
+    return this.defaultRoot;
+  }
+
   resolveStorageDir(configuredDir?: string): string {
     const trimmed = configuredDir?.trim();
     const target = trimmed ? path.resolve(trimmed) : this.defaultRoot;
@@ -319,6 +323,7 @@ export async function pickLocalMediaFile(): Promise<{
   try {
     if (platform === "darwin") {
       const script = [
+        "activate",
         'set chosenFile to choose file with prompt "Select audio or video recording"',
         "return POSIX path of chosenFile",
       ].join("\n");
@@ -329,18 +334,41 @@ export async function pickLocalMediaFile(): Promise<{
       return { supported: true, cancelled: !picked, path: picked || null };
     }
     if (platform === "linux") {
+      if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+        return { supported: false, cancelled: false, path: null };
+      }
       const filter = SUPPORTED_MEDIA_EXTENSIONS.map((e) => `*${e}`).join(" ");
-      const { stdout } = await execFileAsync(
-        "zenity",
-        [
-          "--file-selection",
-          "--title=Select audio or video recording",
-          `--file-filter=Audio/Video | ${filter}`,
-        ],
-        { timeout: 120_000 },
-      );
-      const picked = stdout.trim();
-      return { supported: true, cancelled: !picked, path: picked || null };
+      try {
+        const { stdout } = await execFileAsync(
+          "zenity",
+          [
+            "--file-selection",
+            "--title=Select audio or video recording",
+            `--file-filter=Audio/Video | ${filter}`,
+          ],
+          { timeout: 120_000 },
+        );
+        const picked = stdout.trim();
+        return { supported: true, cancelled: !picked, path: picked || null };
+      } catch (zenErr) {
+        if ((zenErr as { code?: string | number }).code === 1) {
+          return { supported: true, cancelled: true, path: null };
+        }
+        // Fallback to KDE kdialog when zenity is not installed
+        const { stdout } = await execFileAsync(
+          "kdialog",
+          [
+            "--getopenfilename",
+            os.homedir(),
+            `${filter} | Audio & Video`,
+            "--title",
+            "Select audio or video recording",
+          ],
+          { timeout: 120_000 },
+        );
+        const picked = stdout.trim();
+        return { supported: true, cancelled: !picked, path: picked || null };
+      }
     }
     if (platform === "win32") {
       const ps = [
@@ -370,5 +398,170 @@ export async function pickLocalMediaFile(): Promise<{
       return { supported: true, cancelled: true, path: null };
     }
     return { supported: false, cancelled: false, path: null };
+  }
+}
+
+function normalizePickedDir(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const resolved = path.resolve(trimmed);
+  return resolved;
+}
+
+/**
+ * Opens a native OS folder picker on the local host (Finder on macOS,
+ * zenity on Linux, FolderBrowserDialog on Windows).
+ */
+export async function pickLocalDirectory(
+  initialDir?: string,
+  prompt = "Select folder for STT Center recordings",
+): Promise<{
+  supported: boolean;
+  cancelled: boolean;
+  path: string | null;
+}> {
+  const platform = process.platform;
+  const validInitial =
+    initialDir && existsSync(initialDir) ? path.resolve(initialDir) : null;
+
+  try {
+    if (platform === "darwin") {
+      const script = [
+        "on run argv",
+        "  set promptText to item 1 of argv",
+        "  set defaultDir to item 2 of argv",
+        "  activate",
+        '  if defaultDir is not "" then',
+        "    try",
+        "      set chosenFolder to choose folder with prompt promptText default location (POSIX file defaultDir)",
+        "    on error errMsg number errNum",
+        "      if errNum is -128 then error errMsg number errNum",
+        "      set chosenFolder to choose folder with prompt promptText",
+        "    end try",
+        "  else",
+        "    set chosenFolder to choose folder with prompt promptText",
+        "  end if",
+        "  return POSIX path of chosenFolder",
+        "end run",
+      ].join("\n");
+      const { stdout } = await execFileAsync(
+        "osascript",
+        ["-e", script, "--", prompt, validInitial ?? ""],
+        { timeout: 120_000 },
+      );
+      const picked = normalizePickedDir(stdout);
+      return { supported: true, cancelled: !picked, path: picked };
+    }
+    if (platform === "linux") {
+      if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+        return { supported: false, cancelled: false, path: null };
+      }
+      const zenityArgs = [
+        "--file-selection",
+        "--directory",
+        `--title=${prompt}`,
+      ];
+      if (validInitial) {
+        zenityArgs.push(
+          `--filename=${validInitial.endsWith("/") ? validInitial : `${validInitial}/`}`,
+        );
+      }
+      try {
+        const { stdout } = await execFileAsync("zenity", zenityArgs, {
+          timeout: 120_000,
+        });
+        const picked = normalizePickedDir(stdout);
+        return { supported: true, cancelled: !picked, path: picked };
+      } catch (zenErr) {
+        if ((zenErr as { code?: string | number }).code === 1) {
+          return { supported: true, cancelled: true, path: null };
+        }
+        // Fallback to KDE kdialog when zenity is not installed
+        const { stdout } = await execFileAsync(
+          "kdialog",
+          [
+            "--getexistingdirectory",
+            validInitial ?? os.homedir(),
+            "--title",
+            prompt,
+          ],
+          { timeout: 120_000 },
+        );
+        const picked = normalizePickedDir(stdout);
+        return { supported: true, cancelled: !picked, path: picked };
+      }
+    }
+    if (platform === "win32") {
+      const ps = [
+        "Add-Type -AssemblyName System.Windows.Forms;",
+        "$d = New-Object System.Windows.Forms.FolderBrowserDialog;",
+        "$d.Description = $env:STT_PICKER_TITLE;",
+        "$d.ShowNewFolderButton = $true;",
+        "if ($env:STT_PICKER_DIR -and (Test-Path -LiteralPath $env:STT_PICKER_DIR)) { $d.SelectedPath = $env:STT_PICKER_DIR };",
+        "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $d.SelectedPath }",
+      ].join(" ");
+      const { stdout } = await execFileAsync(
+        "powershell",
+        ["-NoProfile", "-STA", "-Command", ps],
+        {
+          timeout: 120_000,
+          env: {
+            ...process.env,
+            STT_PICKER_TITLE: prompt,
+            STT_PICKER_DIR: validInitial ?? "",
+          },
+        },
+      );
+      const picked = normalizePickedDir(stdout);
+      return { supported: true, cancelled: !picked, path: picked };
+    }
+    return { supported: false, cancelled: false, path: null };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      msg.includes("-128") ||
+      msg.toLowerCase().includes("cancel") ||
+      (err as { code?: number }).code === 1
+    ) {
+      return { supported: true, cancelled: true, path: null };
+    }
+    return { supported: false, cancelled: false, path: null };
+  }
+}
+
+/**
+ * Opens a directory in the host OS file manager (Finder / Explorer / xdg-open).
+ */
+export async function openDirectoryInFileManager(
+  dirPath: string,
+): Promise<{ opened: boolean }> {
+  const resolved = path.resolve(dirPath);
+  mkdirSync(resolved, { recursive: true });
+  try {
+    if (process.platform === "darwin") {
+      await execFileAsync("open", [resolved], { timeout: 10_000 });
+      return { opened: true };
+    }
+    if (process.platform === "linux") {
+      if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+        return { opened: false };
+      }
+      await execFileAsync("xdg-open", [resolved], { timeout: 10_000 });
+      return { opened: true };
+    }
+    if (process.platform === "win32") {
+      try {
+        await execFileAsync("explorer", [resolved], { timeout: 10_000 });
+      } catch (winErr) {
+        // Windows explorer.exe commonly exits with code 1 even after opening the folder
+        if ((winErr as { code?: string | number }).code !== 1) {
+          throw winErr;
+        }
+      }
+      return { opened: true };
+    }
+    return { opened: false };
+  } catch {
+    return { opened: false };
   }
 }

@@ -14,10 +14,11 @@ STT Center provides a local speech-to-text, speaker diarization, and meeting ana
 - `bb stt show <transcription-id> [--locale en|ru] [--json]` — Print a transcription's Markdown summary, agreements/promises, and speaker-attributed transcript.
 - `bb stt recordings [--json]` — List audio/video files stored in the STT Center media library.
 - `bb stt add <path> [--title <title>] [--date YYYY-MM-DD] [--speakers <1-30>] [--transcribe] [--json]` — Copy a local audio/video file into managed storage and optionally queue transcription + summary.
+- `bb stt config [--set <key=value>] [--json]` — Inspect or update STT Center settings (secret values are never printed).
 
 ## Configuration
 
-Settings live in BB under **Settings → Installed plugins → STT Center** (or via `bb plugin config stt-center set <key> <value>`):
+Settings live in BB under **Settings → Plugins → STT Center** (interactive bilingual UI with native OS folder picker) or via `bb stt config --set <key=value>`:
 
 - `uiLanguage`: `auto` | `en` | `ru`
 - `storageDir`: custom directory for stored recordings (blank = `<bbDataDir>/plugins/stt-center/recordings`)

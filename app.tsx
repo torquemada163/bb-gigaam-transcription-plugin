@@ -2,10 +2,10 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   definePluginApp,
   experimental_usePluginId,
+  experimental_useProviders,
   useBbNavigate,
   useRealtime,
   useRpc,
-  useSettings,
 } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import type {
@@ -38,6 +38,7 @@ import {
   AddRecordingDialog,
   NewTranscriptionDialog,
 } from "@/components/stt/modals";
+import { SttSettingsPanel } from "@/components/stt/settings-panel";
 import { TranscriptionDetailView } from "@/components/stt/transcription-detail";
 
 type ActiveTab = "transcriptions" | "recordings" | "environment";
@@ -70,13 +71,16 @@ function parseSubPath(subPath: string): {
 
 function useSttBadge() {
   const rpc = useRpc<typeof sttRpcContract>();
-  const { values } = useSettings();
   const [activeCount, setActiveCount] = useState(0);
+  const [uiLanguage, setUiLanguage] = useState<string | undefined>(undefined);
 
   const refresh = useCallback(() => {
     rpc
       .call("getOverview")
-      .then((res) => setActiveCount(res.activeJobCount))
+      .then((res) => {
+        setActiveCount(res.activeJobCount);
+        setUiLanguage(res.uiLanguage);
+      })
       .catch(() => undefined);
   }, [rpc]);
 
@@ -87,7 +91,7 @@ function useSttBadge() {
   useRealtime(STT_REALTIME_CHANNEL, refresh);
 
   if (activeCount <= 0) return null;
-  const locale = resolveLocale(values?.uiLanguage as string | undefined);
+  const locale = resolveLocale(uiLanguage);
   return {
     count: activeCount,
     label: translate(locale, "badgeRunning", { count: activeCount }),
@@ -96,12 +100,28 @@ function useSttBadge() {
 
 function SttHeaderActions() {
   const rpc = useRpc<typeof sttRpcContract>();
-  const { values } = useSettings();
+  const [uiLanguage, setUiLanguage] = useState<string | undefined>(undefined);
   const [overrideLocale, setOverrideLocale] = useState<ResolvedLocale | null>(
     null,
   );
-  const locale: ResolvedLocale =
-    overrideLocale ?? resolveLocale(values?.uiLanguage as string | undefined);
+
+  const refresh = useCallback(() => {
+    rpc
+      .call("getOverview")
+      .then((res) => {
+        setUiLanguage(res.uiLanguage);
+        setOverrideLocale(null);
+      })
+      .catch(() => undefined);
+  }, [rpc]);
+
+  useEffect(() => {
+    refresh();
+  }, [refresh]);
+
+  useRealtime(STT_REALTIME_CHANNEL, refresh);
+
+  const locale: ResolvedLocale = overrideLocale ?? resolveLocale(uiLanguage);
 
   async function toggleLocale() {
     const next: ResolvedLocale = locale === "ru" ? "en" : "ru";
@@ -127,20 +147,26 @@ function SttHeaderActions() {
   );
 }
 
+function SttSettingsSection() {
+  const { providers } = experimental_useProviders();
+  const options = useMemo(
+    () =>
+      providers.map((p) => ({
+        id: p.id,
+        displayName: p.displayName || p.id,
+        available: p.available,
+      })),
+    [providers],
+  );
+  return <SttSettingsPanel providers={options} />;
+}
+
 function SttCenterPage({ subPath }: { subPath: string }) {
   const rpc = useRpc<typeof sttRpcContract>();
   const navigate = useBbNavigate();
   const pluginId = experimental_usePluginId();
-  const { values } = useSettings();
 
-  const [uiLangPref, setUiLangPref] = useState<string | undefined>(
-    values?.uiLanguage as string | undefined,
-  );
-  useEffect(() => {
-    if (values?.uiLanguage) {
-      setUiLangPref(values.uiLanguage as string);
-    }
-  }, [values?.uiLanguage]);
+  const [uiLangPref, setUiLangPref] = useState<string | undefined>(undefined);
 
   const locale = resolveLocale(uiLangPref);
   const t = useCallback(
@@ -661,5 +687,10 @@ export default definePluginApp((app) => {
     component: SttCenterPage,
     headerContent: SttHeaderActions,
     experimental_useBadge: useSttBadge,
+  });
+
+  app.slots.settingsSection({
+    id: "stt-settings",
+    component: SttSettingsSection,
   });
 });

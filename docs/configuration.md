@@ -1,9 +1,10 @@
 # Configuration
 
-Configure **STT Center** in **Settings → Installed plugins → STT Center** or via CLI:
+Configure **STT Center** in **Settings → Plugins → STT Center** (bilingual UI with native OS folder picker) or via CLI:
 
 ```sh
-bb plugin config stt-center set <key> <value>
+bb stt config
+bb stt config --set <key>=<value>
 ```
 
 ## Settings reference

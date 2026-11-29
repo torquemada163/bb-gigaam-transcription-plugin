@@ -1,6 +1,10 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
+  sttPublicSettingsSchema,
+  sttSettingsPatchSchema,
+} from "./settings.ts";
+import {
   commitmentKindSchema,
   commitmentSchema,
   doctorReportSchema,
@@ -13,8 +17,17 @@ import {
   uiLanguageSchema,
 } from "./types.ts";
 
+export const sttSettingsSnapshotSchema = sttPublicSettingsSchema.extend({
+  resolvedStorageDir: z.string(),
+  defaultStorageDir: z.string(),
+  hasHfToken: z.boolean(),
+  hasSummaryApiKey: z.boolean(),
+  platform: z.string(),
+});
+export type SttSettingsSnapshot = z.infer<typeof sttSettingsSnapshotSchema>;
+
 export const sttRpcContract = defineRpcContract({
-  // ---- Overview & Preferences ----
+  // ---- Overview & Settings ----
   getOverview: {
     input: z.null(),
     output: z.object({
@@ -27,6 +40,33 @@ export const sttRpcContract = defineRpcContract({
       diarizationEngine: z.string(),
       gigaamRevision: z.string(),
       device: z.string(),
+    }),
+  },
+  getSettings: {
+    input: z.null(),
+    output: sttSettingsSnapshotSchema,
+  },
+  updateSettings: {
+    input: sttSettingsPatchSchema,
+    output: sttSettingsSnapshotSchema,
+  },
+  pickStorageDirectory: {
+    input: z
+      .object({
+        prompt: z.string().max(200).optional(),
+      })
+      .strict(),
+    output: z.object({
+      supported: z.boolean(),
+      cancelled: z.boolean(),
+      path: z.string().nullable(),
+    }),
+  },
+  openStorageDirectory: {
+    input: z.null(),
+    output: z.object({
+      opened: z.boolean(),
+      path: z.string(),
     }),
   },
   setUiLanguage: {
