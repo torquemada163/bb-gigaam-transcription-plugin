@@ -716,6 +716,200 @@ export class SttRepository {
     return this.mapSegment(updated);
   }
 
+  mergeSpeakers(
+    transcriptionId: string,
+    input: {
+      sourceSpeakerIds: string[];
+      targetSpeakerId: string;
+      targetName?: string;
+    },
+  ): TranscriptionDetail | null {
+    const current = this.getTranscription(transcriptionId);
+    if (!current) return null;
+
+    const targetId = input.targetSpeakerId.trim();
+    if (!targetId) return current;
+
+    const sourceSet = new Set(
+      input.sourceSpeakerIds
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0 && s !== targetId),
+    );
+    const trimmedTargetName = input.targetName?.trim();
+    if (sourceSet.size === 0 && !trimmedTargetName) {
+      return current;
+    }
+
+    const tx = this.db.transaction(() => {
+      const now = new Date().toISOString();
+
+      // Reassign segments and coalesce immediately adjacent same-speaker turns (gap <= 1.5s)
+      const segRows = this.db
+        .prepare(
+          `SELECT * FROM segments WHERE transcription_id = ? ORDER BY seq ASC`,
+        )
+        .all(transcriptionId) as SegmentRow[];
+
+      const coalesced: Array<{
+        id: string;
+        speaker_id: string;
+        start_sec: number;
+        end_sec: number;
+        text: string;
+        edited: number;
+      }> = [];
+
+      for (const row of segRows) {
+        const nextSpeaker = sourceSet.has(row.speaker_id)
+          ? targetId
+          : row.speaker_id;
+        const prev = coalesced[coalesced.length - 1];
+        if (
+          prev &&
+          prev.speaker_id === nextSpeaker &&
+          row.start_sec - prev.end_sec <= 1.5
+        ) {
+          prev.end_sec = Math.max(prev.end_sec, row.end_sec);
+          prev.text = `${prev.text} ${row.text}`.trim();
+          prev.edited = prev.edited || row.edited ? 1 : 0;
+        } else {
+          coalesced.push({
+            id: row.id,
+            speaker_id: nextSpeaker,
+            start_sec: row.start_sec,
+            end_sec: row.end_sec,
+            text: row.text,
+            edited: row.edited,
+          });
+        }
+      }
+
+      this.db
+        .prepare(`DELETE FROM segments WHERE transcription_id = ?`)
+        .run(transcriptionId);
+      const insertSeg = this.db.prepare(
+        `INSERT INTO segments (id, transcription_id, seq, speaker_id, start_sec, end_sec, text, edited)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      coalesced.forEach((seg, idx) => {
+        insertSeg.run(
+          seg.id,
+          transcriptionId,
+          idx,
+          seg.speaker_id,
+          seg.start_sec,
+          seg.end_sec,
+          seg.text,
+          seg.edited,
+        );
+      });
+
+      // Update speaker map
+      const nextSpeakers: Record<string, string> = {};
+      for (const [k, v] of Object.entries(current.speakers)) {
+        if (!sourceSet.has(k)) {
+          nextSpeakers[k] = v;
+        }
+      }
+      const resolvedTargetName =
+        trimmedTargetName || nextSpeakers[targetId]?.trim() || targetId;
+      nextSpeakers[targetId] = resolvedTargetName;
+
+      // Replace literal merged speaker IDs in commitments owner/recipient if present
+      if (sourceSet.size > 0) {
+        const cmtRows = this.db
+          .prepare(`SELECT id, owner, recipient FROM commitments WHERE transcription_id = ?`)
+          .all(transcriptionId) as Array<{
+          id: string;
+          owner: string;
+          recipient: string;
+        }>;
+        const updateCmt = this.db.prepare(
+          `UPDATE commitments SET owner = ?, recipient = ? WHERE id = ?`,
+        );
+        for (const c of cmtRows) {
+          let owner = c.owner;
+          let recipient = c.recipient;
+          let changed = false;
+          for (const srcId of sourceSet) {
+            if (owner.includes(srcId)) {
+              owner = owner.replaceAll(srcId, resolvedTargetName);
+              changed = true;
+            }
+            if (recipient.includes(srcId)) {
+              recipient = recipient.replaceAll(srcId, resolvedTargetName);
+              changed = true;
+            }
+          }
+          if (changed) {
+            updateCmt.run(owner, recipient, c.id);
+          }
+        }
+      }
+
+      this.db
+        .prepare(
+          `UPDATE transcriptions SET speakers_json = ?, updated_at = ? WHERE id = ?`,
+        )
+        .run(JSON.stringify(nextSpeakers), now, transcriptionId);
+    });
+
+    tx();
+    return this.getTranscription(transcriptionId);
+  }
+
+  consolidateSameNameSpeakers(
+    transcriptionId: string,
+  ): { detail: TranscriptionDetail; mergedCount: number } | null {
+    const current = this.getTranscription(transcriptionId);
+    if (!current) return null;
+
+    // Calculate total speech duration per speaker so we keep the primary ID
+    const durationBySpeaker = new Map<string, number>();
+    for (const seg of current.segments) {
+      durationBySpeaker.set(
+        seg.speakerId,
+        (durationBySpeaker.get(seg.speakerId) ?? 0) +
+          Math.max(0, seg.endSec - seg.startSec),
+      );
+    }
+
+    const groups = new Map<string, { displayName: string; ids: string[] }>();
+    for (const [id, rawName] of Object.entries(current.speakers)) {
+      const name = rawName.trim();
+      if (!name || name === id) continue;
+      const key = name.toLocaleLowerCase();
+      const existing = groups.get(key);
+      if (existing) {
+        existing.ids.push(id);
+      } else {
+        groups.set(key, { displayName: name, ids: [id] });
+      }
+    }
+
+    let mergedCount = 0;
+    let latest: TranscriptionDetail = current;
+    for (const group of groups.values()) {
+      if (group.ids.length < 2) continue;
+      const sorted = [...group.ids].sort(
+        (a, b) =>
+          (durationBySpeaker.get(b) ?? 0) - (durationBySpeaker.get(a) ?? 0),
+      );
+      const [targetId, ...sourceIds] = sorted;
+      const res = this.mergeSpeakers(transcriptionId, {
+        sourceSpeakerIds: sourceIds,
+        targetSpeakerId: targetId,
+        targetName: group.displayName,
+      });
+      if (res) {
+        latest = res;
+        mergedCount += sourceIds.length;
+      }
+    }
+
+    return { detail: latest, mergedCount };
+  }
+
   // ---- Commitments ----
 
   replaceCommitments(

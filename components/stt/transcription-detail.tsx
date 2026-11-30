@@ -61,11 +61,14 @@ export function TranscriptionDetailView({
   const [editingSummary, setEditingSummary] = useState(false);
   const [summaryDraft, setSummaryDraft] = useState(detail.summaryMd);
 
-  // Speaker rename map
+  // Speaker rename map & manual merge state
   const [speakerDrafts, setSpeakerDrafts] = useState<Record<string, string>>(
     detail.speakers,
   );
   const [speakersSavedHint, setSpeakersSavedHint] = useState(false);
+  const [mergingSourceId, setMergingSourceId] = useState<string | null>(null);
+  const [mergeTargetId, setMergeTargetId] = useState<string>("");
+  const [mergingBusy, setMergingBusy] = useState(false);
 
   // Segment inline edit
   const [editingSegmentId, setEditingSegmentId] = useState<string | null>(null);
@@ -95,6 +98,32 @@ export function TranscriptionDetailView({
     for (const seg of detail.segments) ids.add(seg.speakerId);
     return Array.from(ids);
   }, [detail.speakers, detail.segments]);
+
+  const speakerStats = useMemo(() => {
+    const map = new Map<string, { count: number; durationSec: number }>();
+    for (const seg of detail.segments) {
+      const cur = map.get(seg.speakerId) ?? { count: 0, durationSec: 0 };
+      cur.count += 1;
+      cur.durationSec += Math.max(0, seg.endSec - seg.startSec);
+      map.set(seg.speakerId, cur);
+    }
+    return map;
+  }, [detail.segments]);
+
+  const pendingAutoMergeCount = useMemo(() => {
+    const byName = new Map<string, number>();
+    for (const id of speakerOrder) {
+      const name = (speakerDrafts[id] ?? "").trim();
+      if (!name || name === id) continue;
+      const key = name.toLocaleLowerCase();
+      byName.set(key, (byName.get(key) ?? 0) + 1);
+    }
+    let dupes = 0;
+    for (const count of byName.values()) {
+      if (count > 1) dupes += count - 1;
+    }
+    return dupes;
+  }, [speakerOrder, speakerDrafts]);
 
   function displaySpeaker(speakerId: string): string {
     return detail.speakers[speakerId]?.trim() || speakerId;
@@ -129,13 +158,52 @@ export function TranscriptionDetailView({
   }
 
   async function saveSpeakerNames() {
-    await rpc.call("updateTranscription", {
+    const beforeCount = speakerOrder.length;
+    const updated = await rpc.call("updateTranscription", {
       id: detail.id,
       speakers: speakerDrafts,
     });
+    const afterCount = Object.keys(updated.speakers).length;
+    const mergedCount = Math.max(0, beforeCount - afterCount);
     setSpeakersSavedHint(true);
-    toast.success(t("saved"));
+    setMergingSourceId(null);
+    if (mergedCount > 0) {
+      toast.success(t("speakersAutoMerged", { count: mergedCount }));
+    } else {
+      toast.success(t("saved"));
+    }
     onChanged();
+  }
+
+  function startManualMerge(sourceId: string) {
+    setMergingSourceId(sourceId);
+    const defaultTarget = speakerOrder.find((id) => id !== sourceId) ?? "";
+    setMergeTargetId(defaultTarget);
+  }
+
+  async function confirmManualMerge() {
+    if (!mergingSourceId || !mergeTargetId || mergingSourceId === mergeTargetId) {
+      return;
+    }
+    setMergingBusy(true);
+    try {
+      const targetDraft = speakerDrafts[mergeTargetId]?.trim();
+      await rpc.call("mergeSpeakers", {
+        transcriptionId: detail.id,
+        sourceSpeakerIds: [mergingSourceId],
+        targetSpeakerId: mergeTargetId,
+        ...(targetDraft ? { targetName: targetDraft } : {}),
+      });
+      setMergingSourceId(null);
+      setMergeTargetId("");
+      setSpeakersSavedHint(true);
+      toast.success(t("speakersMerged"));
+      onChanged();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMergingBusy(false);
+    }
   }
 
   async function saveSegment(seg: Segment) {
@@ -685,45 +753,141 @@ export function TranscriptionDetailView({
         </CardHeader>
         <CardContent className="space-y-4">
           {speakerOrder.length > 0 && (
-            <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-muted-foreground">
-                  {t("speakersPanel")}
-                </span>
+            <div className="space-y-2.5 rounded-lg border border-border bg-muted/30 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-medium text-muted-foreground">
+                    {t("speakersPanel")}
+                  </span>
+                  <span className="rounded-full bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                    {speakerOrder.length}
+                  </span>
+                </div>
                 <Button
                   size="sm"
-                  variant="secondary"
+                  variant={pendingAutoMergeCount > 0 ? "default" : "secondary"}
                   className="h-7 text-xs"
                   onClick={() => void saveSpeakerNames()}
                 >
-                  {t("applySpeakerNames")}
+                  {pendingAutoMergeCount > 0
+                    ? t("applyAndMergeSpeakers", { count: pendingAutoMergeCount })
+                    : t("applySpeakerNames")}
                 </Button>
               </div>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                {speakerOrder.map((spkId, idx) => (
-                  <div key={spkId} className="flex items-center gap-2">
-                    <span
+                {speakerOrder.map((spkId, idx) => {
+                  const stats = speakerStats.get(spkId);
+                  const isMergingThis = mergingSourceId === spkId;
+                  return (
+                    <div
+                      key={spkId}
                       className={cn(
-                        "shrink-0 rounded border px-1.5 py-0.5 font-mono text-[11px]",
-                        speakerBadgeClasses(idx),
+                        "flex items-center gap-1.5 rounded-md p-1",
+                        isMergingThis && "bg-primary/10 ring-1 ring-primary/30",
                       )}
                     >
-                      {spkId}
-                    </span>
-                    <Input
-                      value={speakerDrafts[spkId] ?? spkId}
-                      onChange={(e) =>
-                        setSpeakerDrafts((prev) => ({
-                          ...prev,
-                          [spkId]: e.target.value,
-                        }))
-                      }
-                      placeholder={t("renameSpeakerPlaceholder")}
-                      className="h-7 text-xs"
-                    />
-                  </div>
-                ))}
+                      <span
+                        className={cn(
+                          "shrink-0 rounded border px-1.5 py-0.5 font-mono text-[11px]",
+                          speakerBadgeClasses(idx),
+                        )}
+                        title={
+                          stats
+                            ? `${stats.count} / ${formatTime(stats.durationSec)}`
+                            : undefined
+                        }
+                      >
+                        {spkId}
+                      </span>
+                      <Input
+                        value={speakerDrafts[spkId] ?? spkId}
+                        onChange={(e) =>
+                          setSpeakerDrafts((prev) => ({
+                            ...prev,
+                            [spkId]: e.target.value,
+                          }))
+                        }
+                        placeholder={t("renameSpeakerPlaceholder")}
+                        className="h-7 min-w-0 flex-1 text-xs"
+                      />
+                      {stats && (
+                        <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                          {formatTime(stats.durationSec)}
+                        </span>
+                      )}
+                      {speakerOrder.length > 1 && (
+                        <Button
+                          size="icon"
+                          variant={isMergingThis ? "secondary" : "ghost"}
+                          className="size-7 shrink-0 text-muted-foreground hover:text-foreground"
+                          aria-label={t("mergeSpeaker")}
+                          onClick={() =>
+                            isMergingThis
+                              ? setMergingSourceId(null)
+                              : startManualMerge(spkId)
+                          }
+                        >
+                          <Icon name="GitMerge" className="size-3.5" />
+                        </Button>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
+
+              {mergingSourceId && speakerOrder.length > 1 && (
+                <div className="flex flex-wrap items-center gap-2 rounded-md border border-primary/30 bg-background/80 p-2 text-xs">
+                  <span className="font-medium text-foreground">
+                    {t("mergeSpeakerInto", {
+                      source: `${displaySpeaker(mergingSourceId)}${displaySpeaker(mergingSourceId) !== mergingSourceId ? ` (${mergingSourceId})` : ""}`,
+                    })}
+                  </span>
+                  <select
+                    value={mergeTargetId}
+                    onChange={(e) => setMergeTargetId(e.target.value)}
+                    disabled={mergingBusy}
+                    className="min-w-44 flex-1 rounded-md border border-input bg-background px-2 py-1 text-xs text-foreground"
+                  >
+                    <option value="">{t("selectTargetSpeaker")}</option>
+                    {speakerOrder
+                      .filter((id) => id !== mergingSourceId)
+                      .map((id) => {
+                        const st = speakerStats.get(id);
+                        const label = displaySpeaker(id);
+                        return (
+                          <option key={id} value={id}>
+                            {label !== id ? `${label} (${id})` : id}
+                            {st ? ` — ${formatTime(st.durationSec)}` : ""}
+                          </option>
+                        );
+                      })}
+                  </select>
+                  <Button
+                    size="sm"
+                    className="h-7 text-xs"
+                    disabled={mergingBusy || !mergeTargetId}
+                    onClick={() => void confirmManualMerge()}
+                  >
+                    <Icon name="GitMerge" className="mr-1 size-3.5" />
+                    {t("mergeSpeakerConfirm")}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-7 text-xs"
+                    disabled={mergingBusy}
+                    onClick={() => setMergingSourceId(null)}
+                  >
+                    {t("cancel")}
+                  </Button>
+                </div>
+              )}
+
+              {speakerOrder.length > 1 && (
+                <p className="text-[11px] text-muted-foreground">
+                  {t("speakersAutoMergeHint")}
+                </p>
+              )}
               {speakersSavedHint && (
                 <p className="text-xs text-muted-foreground">
                   {t("speakersUpdatedHint")}

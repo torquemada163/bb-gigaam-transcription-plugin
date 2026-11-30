@@ -852,8 +852,12 @@ export default async function plugin(bb: BbPluginApi) {
           message: `Transcription ${id} not found`,
         });
       }
+      const finalDetail =
+        speakers !== undefined
+          ? (repo.consolidateSameNameSpeakers(id)?.detail ?? updated)
+          : updated;
       publishEvent({ type: "data-changed", targetId: id });
-      return updated;
+      return finalDetail;
     },
 
     updateSegment({ id, text, speakerId }) {
@@ -866,6 +870,22 @@ export default async function plugin(bb: BbPluginApi) {
       }
       publishEvent({ type: "data-changed", targetId: updated.transcriptionId });
       return updated;
+    },
+
+    mergeSpeakers({ transcriptionId, sourceSpeakerIds, targetSpeakerId, targetName }) {
+      const merged = repo.mergeSpeakers(transcriptionId, {
+        sourceSpeakerIds,
+        targetSpeakerId,
+        targetName,
+      });
+      if (!merged) {
+        throw new experimental_PluginRpcRefusal({
+          code: "not_found",
+          message: `Transcription ${transcriptionId} not found`,
+        });
+      }
+      publishEvent({ type: "data-changed", targetId: transcriptionId });
+      return merged;
     },
 
     upsertCommitment(input) {

@@ -150,6 +150,65 @@ describe("SttRepository", () => {
       cleanup();
     }
   });
+
+  it("merges speakers manually and automatically consolidates same-name speakers", () => {
+    const { repo, cleanup } = createTestRepo();
+    try {
+      const tr = repo.createTranscription({
+        recordingId: null,
+        title: "Daily Standup",
+        meetingDate: "2026-11-30",
+        status: "completed",
+      });
+      repo.replaceSegments(tr.id, [
+        { speakerId: "SPEAKER_00", startSec: 0, endSec: 5, text: "Привет." },
+        { speakerId: "SPEAKER_01", startSec: 5.5, endSec: 10, text: "Продолжаю фразу." },
+        { speakerId: "SPEAKER_02", startSec: 15, endSec: 25, text: "Другой спикер." },
+        { speakerId: "SPEAKER_03", startSec: 25.4, endSec: 30, text: "Ещё мысль." },
+      ]);
+      repo.upsertCommitment({
+        transcriptionId: tr.id,
+        kind: "promise",
+        owner: "SPEAKER_01",
+        recipient: "SPEAKER_02",
+        description: "Проверить логи",
+      });
+
+      // Manual merge: SPEAKER_01 -> SPEAKER_00 should coalesce adjacent turns (gap 0.5s <= 1.5s)
+      const afterManual = repo.mergeSpeakers(tr.id, {
+        sourceSpeakerIds: ["SPEAKER_01"],
+        targetSpeakerId: "SPEAKER_00",
+        targetName: "Алексей",
+      })!;
+      assert.equal(Object.keys(afterManual.speakers).length, 3);
+      assert.equal(afterManual.speakers.SPEAKER_00, "Алексей");
+      assert.equal(afterManual.segments.length, 3);
+      assert.equal(afterManual.segments[0].text, "Привет. Продолжаю фразу.");
+      assert.equal(afterManual.segments[0].endSec, 10);
+      assert.equal(afterManual.commitments[0].owner, "Алексей");
+
+      // Automatic merge on same name (case-insensitive)
+      repo.updateTranscription(tr.id, {
+        speakers: {
+          ...afterManual.speakers,
+          SPEAKER_02: "Антон",
+          SPEAKER_03: "антон",
+        },
+      });
+      const consolidated = repo.consolidateSameNameSpeakers(tr.id)!;
+      assert.equal(consolidated.mergedCount, 1);
+      assert.equal(Object.keys(consolidated.detail.speakers).length, 2);
+      // SPEAKER_02 had 10s vs SPEAKER_03 4.6s, so SPEAKER_02 is kept as target
+      assert.equal(consolidated.detail.speakers.SPEAKER_02, "Антон");
+      assert.equal(consolidated.detail.segments.length, 2);
+      assert.equal(
+        consolidated.detail.segments[1].text,
+        "Другой спикер. Ещё мысль.",
+      );
+    } finally {
+      cleanup();
+    }
+  });
 });
 
 describe("RecordingStorage", () => {

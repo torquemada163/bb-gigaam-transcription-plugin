@@ -42,10 +42,10 @@ SHERPA_SEG_ARCHIVE_URL = (
 )
 SHERPA_EMB_MODEL_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
-    "speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
+    "speaker-recongition-models/nemo_en_titanet_large.onnx"
 )
 SHERPA_SEG_REL_PATH = Path("sherpa-onnx-pyannote-segmentation-3-0") / "model.onnx"
-SHERPA_EMB_FILENAME = "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
+SHERPA_EMB_FILENAME = "nemo_en_titanet_large.onnx"
 
 _CANCELLED = False
 
@@ -493,7 +493,7 @@ def download_sherpa_diarization(models_dir: Path) -> tuple[Path, Path]:
         _download_file(
             SHERPA_EMB_MODEL_URL,
             emb_path,
-            "Speaker embedding model (3D-Speaker ONNX)",
+            "Speaker embedding model (NeMo TitaNet Large ONNX)",
             84,
             14,
         )
@@ -574,22 +574,29 @@ def diarize_sherpa(
         audio = audio.mean(axis=1)
     audio = np.ascontiguousarray(audio, dtype=np.float32)
 
+    # sherpa-onnx FastClustering uses L2 distance on normalized embeddings
+    # (dist = sqrt(2 * (1 - cos_sim))). For NeMo TitaNet Large, a threshold of
+    # 0.80 balances avoiding false merges of similar voices while keeping each
+    # speaker cohesive across conference-audio turns.
+    num_threads = max(1, min(4, os.cpu_count() or 1))
     clustering = (
         sherpa_onnx.FastClusteringConfig(num_clusters=int(num_speakers))
         if num_speakers and num_speakers > 0
-        else sherpa_onnx.FastClusteringConfig(num_clusters=-1, threshold=0.55)
+        else sherpa_onnx.FastClusteringConfig(num_clusters=-1, threshold=0.80)
     )
     config = sherpa_onnx.OfflineSpeakerDiarizationConfig(
         segmentation=sherpa_onnx.OfflineSpeakerSegmentationModelConfig(
             pyannote=sherpa_onnx.OfflineSpeakerSegmentationPyannoteModelConfig(
                 model=str(seg_path),
-            )
+            ),
+            num_threads=num_threads,
         ),
         embedding=sherpa_onnx.SpeakerEmbeddingExtractorConfig(
             model=str(emb_path),
+            num_threads=num_threads,
         ),
         clustering=clustering,
-        min_duration_on=0.3,
+        min_duration_on=0.5,
         min_duration_off=0.5,
     )
     if not config.validate():
@@ -822,6 +829,72 @@ def load_gigaam_model(model_dir: Path, revision: str, device: str) -> tuple[Any,
         raise
 
 
+def dedupe_overlapping_turns(
+    turns: list[dict[str, Any]],
+    overlap_ratio: float = 0.75,
+    max_duplicate_sec: float = 3.0,
+) -> list[dict[str, Any]]:
+    """
+    Remove short parasitic overlapping turns produced by segmentation echo/artifacts
+    (e.g. a 1-2s slice nested inside a longer concurrent turn) and merge overlapping
+    turns attributed to the same speaker.
+    """
+    ordered = sorted(
+        (t for t in turns if float(t["end"]) - float(t["start"]) > 0.05),
+        key=lambda t: (-(float(t["end"]) - float(t["start"])), float(t["start"])),
+    )
+    if not ordered:
+        return []
+
+    kept: list[dict[str, Any]] = []
+    for turn in ordered:
+        start = float(turn["start"])
+        end = float(turn["end"])
+        dur = end - start
+        speaker = turn["speaker"]
+
+        dropped = False
+        merged_same = False
+        for prev in kept:
+            p_start = float(prev["start"])
+            p_end = float(prev["end"])
+            if p_end <= start or p_start >= end:
+                continue
+            overlap = min(end, p_end) - max(start, p_start)
+            if overlap <= 0:
+                continue
+
+            if prev["speaker"] == speaker:
+                prev["start"] = min(p_start, start)
+                prev["end"] = max(p_end, end)
+                merged_same = True
+                break
+
+            p_dur = p_end - p_start
+            # Drop a short fragment mostly nested inside a longer concurrent turn
+            if dur <= max_duplicate_sec and p_dur > dur and (overlap / dur) >= overlap_ratio:
+                dropped = True
+                break
+
+        if not dropped and not merged_same:
+            kept.append({"speaker": speaker, "start": start, "end": end})
+
+    kept.sort(key=lambda t: (t["start"], t["end"]))
+    return kept
+
+
+def normalize_speaker_labels(segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Renumber SPEAKER_XX labels sequentially in order of first appearance."""
+    mapping: dict[str, str] = {}
+    out: list[dict[str, Any]] = []
+    for seg in segments:
+        raw_id = seg["speakerId"]
+        if raw_id not in mapping:
+            mapping[raw_id] = f"SPEAKER_{len(mapping):02d}"
+        out.append({**seg, "speakerId": mapping[raw_id]})
+    return out
+
+
 def merge_adjacent_segments(
     segments: list[dict[str, Any]],
     max_gap_sec: float = 1.5,
@@ -902,6 +975,8 @@ def cmd_transcribe(args: argparse.Namespace) -> int:
 
         if not raw_turns:
             raw_turns = simple_vad_turns(wav_path)
+        else:
+            raw_turns = dedupe_overlapping_turns(raw_turns)
 
         chunks = split_long_turns(raw_turns, audio, sr, max_chunk_sec=22.0)
         emit_progress(
@@ -965,7 +1040,7 @@ def cmd_transcribe(args: argparse.Namespace) -> int:
                 f"Transcribed {idx + 1}/{total_chunks} segments ({actual_device})",
             )
 
-        merged = merge_adjacent_segments(transcribed)
+        merged = normalize_speaker_labels(merge_adjacent_segments(transcribed))
         speakers = sorted({s["speakerId"] for s in merged})
 
         # Heuristic language detection (Cyrillic vs Latin)

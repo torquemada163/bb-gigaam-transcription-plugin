@@ -241,6 +241,17 @@ export const sttRpcContract = defineRpcContract({
       .strict(),
     output: segmentSchema,
   },
+  mergeSpeakers: {
+    input: z
+      .object({
+        transcriptionId: z.string().min(1),
+        sourceSpeakerIds: z.array(z.string().min(1).max(120)).min(1),
+        targetSpeakerId: z.string().min(1).max(120),
+        targetName: z.string().max(120).optional(),
+      })
+      .strict(),
+    output: transcriptionDetailSchema,
+  },
   upsertCommitment: {
     input: z
       .object({

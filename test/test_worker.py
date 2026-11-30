@@ -36,6 +36,36 @@ class TestSttWorker(unittest.TestCase):
         self.assertEqual(merged[0]["endSec"], 4.0)
         self.assertEqual(merged[1]["speakerId"], "SPEAKER_01")
 
+    def test_dedupe_overlapping_turns_and_normalize_speakers(self) -> None:
+        turns = [
+            {"speaker": "SPEAKER_07", "start": 10.0, "end": 20.0},
+            # Short parasitic echo starting slightly before SPEAKER_07
+            {"speaker": "SPEAKER_11", "start": 9.9, "end": 11.2},
+            # Short parasitic echo nested inside SPEAKER_07
+            {"speaker": "SPEAKER_12", "start": 12.1, "end": 13.4},
+            # Same-speaker overlap should merge
+            {"speaker": "SPEAKER_07", "start": 19.5, "end": 22.0},
+            # Real longer concurrent speech should be preserved
+            {"speaker": "SPEAKER_04", "start": 16.0, "end": 25.0},
+        ]
+        deduped = stt_worker.dedupe_overlapping_turns(turns)
+        self.assertEqual(len(deduped), 2)
+        self.assertEqual(deduped[0]["speaker"], "SPEAKER_07")
+        self.assertAlmostEqual(deduped[0]["end"], 22.0)
+        self.assertEqual(deduped[1]["speaker"], "SPEAKER_04")
+
+        normalized = stt_worker.normalize_speaker_labels(
+            [
+                {"speakerId": "SPEAKER_07", "startSec": 0.0, "endSec": 5.0, "text": "A"},
+                {"speakerId": "SPEAKER_04", "startSec": 5.0, "endSec": 9.0, "text": "B"},
+                {"speakerId": "SPEAKER_07", "startSec": 9.0, "endSec": 12.0, "text": "C"},
+            ]
+        )
+        self.assertEqual(
+            [s["speakerId"] for s in normalized],
+            ["SPEAKER_00", "SPEAKER_01", "SPEAKER_00"],
+        )
+
     def test_probe_and_doctor_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             wav_path = Path(tmp) / "tone.wav"

@@ -92,5 +92,7 @@ describe("summarizer prompt & parser", () => {
     });
     assert.match(prompt, /Write ALL output fields .* in Russian/);
     assert.match(prompt, /\[12s \/ 00:12\] Alex:/);
+    assert.match(prompt, /STRICTLY EXCLUDE from `commitments`/);
+    assert.match(prompt, /Routine standup \/ daily status updates/);
   });
 });
