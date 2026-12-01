@@ -829,6 +829,307 @@ def load_gigaam_model(model_dir: Path, revision: str, device: str) -> tuple[Any,
         raise
 
 
+def compute_clean_intervals(
+    turns: list[dict[str, Any]],
+    target_index: int,
+) -> list[tuple[float, float]]:
+    """
+    Return sub-intervals of turns[target_index] that do not overlap with any
+    other speaker's turn. Used to compute cleaner speaker embeddings during
+    cross-talk / interruptions.
+    """
+    target = turns[target_index]
+    sp = target["speaker"]
+    st = float(target["start"])
+    en = float(target["end"])
+    if en <= st:
+        return []
+
+    overlaps: list[tuple[float, float]] = []
+    for idx, other in enumerate(turns):
+        if idx == target_index or other["speaker"] == sp:
+            continue
+        ost = float(other["start"])
+        oen = float(other["end"])
+        if oen > st and ost < en:
+            overlaps.append((max(st, ost), min(en, oen)))
+
+    if not overlaps:
+        return [(st, en)]
+
+    overlaps.sort()
+    pieces: list[tuple[float, float]] = []
+    cur = st
+    for ost, oen in overlaps:
+        if ost > cur:
+            pieces.append((cur, ost))
+        cur = max(cur, oen)
+    if cur < en:
+        pieces.append((cur, en))
+    return pieces
+
+
+def _cosine_sim(a: list[float], b: list[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na <= 1e-8 or nb <= 1e-8:
+        return -1.0
+    return dot / (na * nb)
+
+
+def _add_weighted_vec(a: list[float], b: list[float]) -> list[float]:
+    return [x + y for x, y in zip(a, b)]
+
+
+def merge_speaker_clusters_from_centroids(
+    turns: list[dict[str, Any]],
+    centroids: dict[str, list[float]],
+    major_cos: float = 0.72,
+    minor_cos: float = 0.60,
+    minor_sec: float = 15.0,
+    tiny_sec: float = 2.5,
+    max_temporal_gap_sec: float = 5.0,
+) -> list[dict[str, Any]]:
+    """
+    Three-pass speaker cluster refinement using clean-speech centroids:
+    1. Agglomerative merge of split clusters with cosine similarity >= major_cos.
+    2. Absorb minor fragment clusters (< minor_sec) into the closest larger cluster
+       above minor_cos (or 0.45 for < tiny_sec fragments).
+    3. Reassign stray micro-clusters (< tiny_sec and <= 2 turns, e.g. 0.8s 'Mm-hmm')
+       to the nearest substantial speaker (>= 5s) within max_temporal_gap_sec.
+    """
+    if not turns:
+        return []
+
+    by_sp: dict[str, list[dict[str, Any]]] = {}
+    for t in turns:
+        by_sp.setdefault(t["speaker"], []).append(t)
+    if len(by_sp) <= 1:
+        return [dict(t) for t in turns]
+
+    groups: dict[str, list[str]] = {sp: [sp] for sp in by_sp}
+    g_dur: dict[str, float] = {
+        sp: sum(max(0.0, float(t["end"]) - float(t["start"])) for t in items)
+        for sp, items in by_sp.items()
+    }
+    g_count: dict[str, int] = {sp: len(items) for sp, items in by_sp.items()}
+    g_vec: dict[str, list[float]] = {}
+    for sp, vec in centroids.items():
+        if sp not in by_sp:
+            continue
+        norm = math.sqrt(sum(x * x for x in vec))
+        if norm > 1e-8:
+            weight = max(1.0, g_dur[sp])
+            g_vec[sp] = [(x / norm) * weight for x in vec]
+
+    def _merge(dst: str, src: str) -> None:
+        groups[dst].extend(groups[src])
+        g_dur[dst] += g_dur[src]
+        g_count[dst] += g_count[src]
+        if dst in g_vec and src in g_vec:
+            g_vec[dst] = _add_weighted_vec(g_vec[dst], g_vec[src])
+        elif src in g_vec and dst not in g_vec:
+            g_vec[dst] = g_vec[src]
+        del groups[src]
+        del g_dur[src]
+        del g_count[src]
+        g_vec.pop(src, None)
+
+    # Pass 1: Agglomerative centroid merge for clear duplicate clusters
+    while True:
+        best_cos = -1.0
+        best_pair: tuple[str, str] | None = None
+        keys = [k for k in groups if k in g_vec]
+        for i in range(len(keys)):
+            ki = keys[i]
+            for j in range(i + 1, len(keys)):
+                kj = keys[j]
+                cos = _cosine_sim(g_vec[ki], g_vec[kj])
+                if cos > best_cos:
+                    best_cos = cos
+                    best_pair = (ki, kj)
+        if best_pair is None or best_cos < major_cos:
+            break
+        a, b = best_pair
+        if g_dur[b] > g_dur[a]:
+            a, b = b, a
+        _merge(a, b)
+
+    # Pass 2: Absorb minor clusters (< minor_sec) into closest larger cluster
+    minor_keys = sorted(
+        (k for k in groups if g_dur[k] < minor_sec),
+        key=lambda k: g_dur[k],
+    )
+    for mk in minor_keys:
+        if mk not in groups or mk not in g_vec:
+            continue
+        candidates = [
+            k for k in groups if k != mk and k in g_vec and g_dur[k] >= g_dur[mk]
+        ]
+        if not candidates:
+            continue
+        best_cos = -1.0
+        best_k: str | None = None
+        for ck in candidates:
+            cos = _cosine_sim(g_vec[mk], g_vec[ck])
+            if cos > best_cos:
+                best_cos = cos
+                best_k = ck
+        threshold = 0.45 if g_dur[mk] < tiny_sec else minor_cos
+        if best_k is not None and best_cos >= threshold:
+            _merge(best_k, mk)
+
+    remap: dict[str, str] = {}
+    for canon, members in groups.items():
+        for m in members:
+            remap[m] = canon
+
+    remapped = [
+        {
+            "speaker": remap.get(t["speaker"], t["speaker"]),
+            "start": float(t["start"]),
+            "end": float(t["end"]),
+        }
+        for t in turns
+    ]
+
+    # Pass 3: Reassign stray micro-clusters (< tiny_sec and <= 2 turns) when
+    # substantial speakers (>= 5s) exist in the recording.
+    substantial = {k for k in groups if g_dur[k] >= 5.0}
+    stray = {
+        k
+        for k in groups
+        if k not in substantial and g_dur[k] < tiny_sec and g_count[k] <= 2
+    }
+    if stray and substantial:
+        substantial_turns = [t for t in remapped if t["speaker"] in substantial]
+        for turn in remapped:
+            sp = turn["speaker"]
+            if sp not in stray:
+                continue
+            st, en = turn["start"], turn["end"]
+            best_gap = float("inf")
+            best_sp: str | None = None
+            for other in substantial_turns:
+                if other["end"] >= st and other["start"] <= en:
+                    gap = 0.0
+                elif other["end"] < st:
+                    gap = st - other["end"]
+                else:
+                    gap = other["start"] - en
+                if gap < best_gap:
+                    best_gap = gap
+                    best_sp = other["speaker"]
+            if best_sp is not None and best_gap <= max_temporal_gap_sec:
+                turn["speaker"] = best_sp
+            elif sp in g_vec:
+                # Fallback to closest substantial speaker by embedding if reasonably close
+                best_cos = -1.0
+                best_emb_sp: str | None = None
+                for cand in substantial:
+                    if cand not in g_vec:
+                        continue
+                    cos = _cosine_sim(g_vec[sp], g_vec[cand])
+                    if cos > best_cos:
+                        best_cos = cos
+                        best_emb_sp = cand
+                if best_emb_sp is not None and best_cos >= 0.35:
+                    turn["speaker"] = best_emb_sp
+
+    return remapped
+
+
+def refine_sherpa_speakers(
+    turns: list[dict[str, Any]],
+    audio: Any,
+    sample_rate: int,
+    emb_path: Path,
+    num_threads: int,
+    max_sample_sec: float = 60.0,
+) -> list[dict[str, Any]]:
+    """
+    Post-process sherpa-onnx diarization output by recomputing weighted speaker
+    centroids strictly from non-overlapping clean speech intervals and merging
+    duplicate / fragment clusters caused by cross-talk.
+    """
+    if len({t["speaker"] for t in turns}) <= 1:
+        return turns
+
+    import numpy as np  # type: ignore
+    import sherpa_onnx  # type: ignore
+
+    extractor = sherpa_onnx.SpeakerEmbeddingExtractor(
+        sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+            model=str(emb_path),
+            num_threads=num_threads,
+        )
+    )
+
+    def _extract(start: float, end: float) -> Any | None:
+        s_idx = max(0, int(start * sample_rate))
+        e_idx = min(len(audio), int(end * sample_rate))
+        clip = audio[s_idx:e_idx]
+        if len(clip) < int(0.4 * sample_rate):
+            return None
+        stream = extractor.create_stream()
+        stream.accept_waveform(sample_rate=sample_rate, waveform=clip)
+        stream.input_finished()
+        if not extractor.is_ready(stream):
+            return None
+        vec = np.asarray(extractor.compute(stream), dtype=np.float32)
+        norm = float(np.linalg.norm(vec))
+        return vec / norm if norm > 1e-8 else None
+
+    by_sp_indices: dict[str, list[int]] = {}
+    for idx, t in enumerate(turns):
+        by_sp_indices.setdefault(t["speaker"], []).append(idx)
+
+    centroids: dict[str, list[float]] = {}
+    for sp, indices in by_sp_indices.items():
+        clean_pieces: list[tuple[float, float, float]] = []
+        raw_pieces: list[tuple[float, float, float]] = []
+        for idx in indices:
+            st = float(turns[idx]["start"])
+            en = float(turns[idx]["end"])
+            if en > st:
+                raw_pieces.append((en - st, st, en))
+            for ps, pe in compute_clean_intervals(turns, idx):
+                if pe > ps:
+                    clean_pieces.append((pe - ps, ps, pe))
+
+        clean_pieces.sort(reverse=True)
+        raw_pieces.sort(reverse=True)
+        selected = [p for p in clean_pieces if p[0] >= 0.8]
+        if not selected:
+            selected = [p for p in raw_pieces if p[0] >= 0.4]
+
+        vecs: list[tuple[float, Any]] = []
+        budget = 0.0
+        for _dur, ps, pe in selected:
+            cur = ps
+            while cur < pe and budget < max_sample_sec:
+                ce = min(pe, cur + 10.0)
+                if ce - cur >= 0.4:
+                    v = _extract(cur, ce)
+                    if v is not None:
+                        w = ce - cur
+                        vecs.append((w, v))
+                        budget += w
+                cur = ce
+            if budget >= max_sample_sec:
+                break
+
+        if vecs:
+            wsum = sum(w * v for w, v in vecs)
+            norm = float(np.linalg.norm(wsum))
+            if norm > 1e-8:
+                centroids[sp] = (wsum / norm).tolist()
+
+    refined = merge_speaker_clusters_from_centroids(turns, centroids)
+    return dedupe_overlapping_turns(refined)
+
+
 def dedupe_overlapping_turns(
     turns: list[dict[str, Any]],
     overlap_ratio: float = 0.75,
@@ -977,6 +1278,21 @@ def cmd_transcribe(args: argparse.Namespace) -> int:
             raw_turns = simple_vad_turns(wav_path)
         else:
             raw_turns = dedupe_overlapping_turns(raw_turns)
+            if diar_engine == "sherpa-onnx" and not num_speakers:
+                _, emb_path = get_sherpa_paths(models_dir)
+                if emb_path.is_file():
+                    emit_progress(
+                        "diarization",
+                        41,
+                        "Refining speaker clusters from clean non-overlapping speech...",
+                    )
+                    raw_turns = refine_sherpa_speakers(
+                        raw_turns,
+                        audio,
+                        sr,
+                        emb_path=emb_path,
+                        num_threads=max(1, min(4, os.cpu_count() or 1)),
+                    )
 
         chunks = split_long_turns(raw_turns, audio, sr, max_chunk_sec=22.0)
         emit_progress(

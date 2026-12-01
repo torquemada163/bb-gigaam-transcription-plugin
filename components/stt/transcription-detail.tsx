@@ -26,6 +26,7 @@ import {
   type TranslationKey,
 } from "@/src/i18n";
 import {
+  formatBytes,
   formatTime,
   speakerBadgeClasses,
   statusBadgeClasses,
@@ -75,6 +76,13 @@ export function TranscriptionDetailView({
   const [segmentTextDraft, setSegmentTextDraft] = useState("");
   const [segmentSpeakerDraft, setSegmentSpeakerDraft] = useState("");
 
+  // Re-transcribe options bar
+  const [retranscribeOpen, setRetranscribeOpen] = useState(false);
+  const [retranscribeSpeakers, setRetranscribeSpeakers] = useState(
+    detail.speakerCountHint ? String(detail.speakerCountHint) : "",
+  );
+  const [retranscribeSummary, setRetranscribeSummary] = useState(true);
+
   // New / edit commitment form
   const [addingCommitment, setAddingCommitment] = useState(false);
   const [editingCommitmentId, setEditingCommitmentId] = useState<string | null>(
@@ -91,6 +99,9 @@ export function TranscriptionDetailView({
     setMetaDate(detail.meetingDate);
     setSummaryDraft(detail.summaryMd);
     setSpeakerDrafts(detail.speakers);
+    setRetranscribeSpeakers(
+      detail.speakerCountHint ? String(detail.speakerCountHint) : "",
+    );
   }, [detail]);
 
   const speakerOrder = useMemo(() => {
@@ -288,11 +299,16 @@ export function TranscriptionDetailView({
 
   async function handleRetranscribe() {
     try {
+      const parsed = retranscribeSpeakers.trim()
+        ? Math.max(1, Math.min(30, Number.parseInt(retranscribeSpeakers.trim(), 10)))
+        : null;
+      const hint = parsed !== null && Number.isFinite(parsed) ? parsed : null;
       await rpc.call("retranscribe", {
         id: detail.id,
-        speakerCountHint: detail.speakerCountHint,
-        generateSummary: true,
+        speakerCountHint: hint,
+        generateSummary: retranscribeSummary,
       });
+      setRetranscribeOpen(false);
       toast.success(t("started"));
       onChanged();
     } catch (err) {
@@ -326,6 +342,18 @@ export function TranscriptionDetailView({
     await rpc.call("deleteTranscription", { id: detail.id });
     toast.success(t("deleted"));
     onDeleted();
+  }
+
+  async function handleDeleteAudioFile() {
+    if (!detail.recordingId) return;
+    if (!window.confirm(t("confirmDeleteAudioFromTranscription"))) return;
+    try {
+      await rpc.call("deleteRecording", { id: detail.recordingId, force: true });
+      toast.success(t("deleted"));
+      onChanged();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    }
   }
 
   const audioUrl = detail.recordingId
@@ -392,6 +420,33 @@ export function TranscriptionDetailView({
               >
                 {t(statusLabelKey[detail.status] ?? "statusCompleted")}
               </span>
+              <span
+                className={cn(
+                  "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium",
+                  detail.recordingExists
+                    ? "border-blue-500/25 bg-blue-500/10 text-blue-700 dark:text-blue-300"
+                    : detail.recordingId
+                      ? "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                      : "border-border bg-muted/50 text-muted-foreground",
+                )}
+                title={
+                  detail.recordingExists && detail.recordingFilename
+                    ? detail.recordingSizeBytes
+                      ? `${detail.recordingFilename} (${formatBytes(detail.recordingSizeBytes)})`
+                      : detail.recordingFilename
+                    : undefined
+                }
+              >
+                <Icon
+                  name={detail.recordingExists ? "Mic" : "FileText"}
+                  className="size-3"
+                />
+                {detail.recordingExists
+                  ? t("audioAttachedBadge")
+                  : detail.recordingId
+                    ? t("audioFileMissingOnDiskBadge")
+                    : t("audioMissingBadge")}
+              </span>
               <Button
                 size="icon"
                 variant="ghost"
@@ -428,8 +483,8 @@ export function TranscriptionDetailView({
           {detail.recordingExists && (
             <Button
               size="sm"
-              variant="outline"
-              onClick={() => void handleRetranscribe()}
+              variant={retranscribeOpen ? "secondary" : "outline"}
+              onClick={() => setRetranscribeOpen((v) => !v)}
             >
               <Icon name="RefreshCw" className="mr-1.5 size-3.5" />
               {t("retranscribe")}
@@ -470,8 +525,53 @@ export function TranscriptionDetailView({
         </div>
       </div>
 
+      {/* Re-transcribe Options Bar */}
+      {retranscribeOpen && detail.recordingExists && (
+        <div className="space-y-2.5 rounded-lg border border-border bg-muted/35 p-3.5 text-xs">
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="flex items-center gap-2 font-medium text-foreground">
+              <span>{t("speakerCountLabel")}</span>
+              <Input
+                type="number"
+                min={1}
+                max={30}
+                value={retranscribeSpeakers}
+                onChange={(e) => setRetranscribeSpeakers(e.target.value)}
+                placeholder={t("speakerCountAuto")}
+                className="h-8 w-36 text-xs"
+              />
+            </label>
+            <label className="flex items-center gap-2 text-foreground">
+              <Checkbox
+                checked={retranscribeSummary}
+                onCheckedChange={(v) => setRetranscribeSummary(v === true)}
+              />
+              <span>{t("generateSummaryLabel")}</span>
+            </label>
+            <div className="ml-auto flex items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setRetranscribeOpen(false)}
+              >
+                {t("cancel")}
+              </Button>
+              <Button size="sm" onClick={() => void handleRetranscribe()}>
+                <Icon name="RefreshCw" className="mr-1.5 size-3.5" />
+                {t("retranscribeConfirm")}
+              </Button>
+            </div>
+          </div>
+          <p className="text-[11px] text-muted-foreground">
+            {t("retranscribeSpeakersHint")}
+          </p>
+        </div>
+      )}
+
       {/* Live Progress / Error Banner */}
-      {(detail.status === "running" || detail.status === "queued") && (
+      {(detail.status === "running" ||
+        detail.status === "queued" ||
+        Boolean(detail.activeJobStage)) && (
         <div className="rounded-lg border border-border bg-muted/40 p-3.5">
           <div className="flex items-center justify-between text-xs font-medium text-foreground">
             <span>{detail.activeJobStage ?? detail.status}</span>
@@ -495,21 +595,60 @@ export function TranscriptionDetailView({
 
       {/* Built-in Audio Player */}
       <Card>
-        <CardContent className="flex flex-col gap-2 py-3 sm:flex-row sm:items-center">
-          <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground sm:w-36">
-            <Icon name="Mic" className="size-4" />
-            <span>{t("audioPlayer")}</span>
-          </div>
+        <CardContent className="space-y-2 py-3">
           {audioUrl && detail.recordingExists ? (
-            <audio
-              ref={audioRef}
-              controls
-              preload="metadata"
-              src={audioUrl}
-              className="h-9 w-full flex-1"
-            />
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex min-w-0 items-center gap-2 text-muted-foreground">
+                  <Icon name="Mic" className="size-4 shrink-0 text-blue-600 dark:text-blue-400" />
+                  <span className="font-medium text-foreground">
+                    {t("audioPlayer")}
+                  </span>
+                  {(detail.recordingFilename || detail.recordingTitle) && (
+                    <span className="truncate font-mono text-[11px]">
+                      {detail.recordingFilename ?? detail.recordingTitle}
+                    </span>
+                  )}
+                  {detail.recordingSizeBytes !== null &&
+                    detail.recordingSizeBytes !== undefined && (
+                      <span className="shrink-0 text-[11px]">
+                        • {formatBytes(detail.recordingSizeBytes)}
+                      </span>
+                    )}
+                </div>
+                {detail.recordingId && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 px-2 text-xs text-muted-foreground hover:text-destructive"
+                    onClick={() => void handleDeleteAudioFile()}
+                  >
+                    <Icon name="Trash2" className="mr-1.5 size-3.5" />
+                    {t("deleteAudioFile")}
+                  </Button>
+                )}
+              </div>
+              <audio
+                ref={audioRef}
+                controls
+                preload="metadata"
+                src={audioUrl}
+                className="h-9 w-full"
+              />
+            </>
           ) : (
-            <p className="text-xs text-muted-foreground">{t("audioMissing")}</p>
+            <div className="flex items-center gap-2.5 text-xs text-muted-foreground">
+              <Icon name="FileText" className="size-4 shrink-0" />
+              <span className="font-medium text-foreground">
+                {detail.recordingId
+                  ? t("audioFileMissingOnDiskBadge")
+                  : t("audioMissingBadge")}
+              </span>
+              <span>—</span>
+              <span>
+                {detail.recordingId ? t("audioMissing") : t("audioRemovedNotice")}
+              </span>
+            </div>
           )}
         </CardContent>
       </Card>
@@ -793,7 +932,7 @@ export function TranscriptionDetailView({
                         )}
                         title={
                           stats
-                            ? `${stats.count} / ${formatTime(stats.durationSec)}`
+                            ? `${stats.count} / ${formatTime(stats.durationSec > 0 ? Math.max(1, Math.round(stats.durationSec)) : 0)}`
                             : undefined
                         }
                       >
@@ -812,7 +951,11 @@ export function TranscriptionDetailView({
                       />
                       {stats && (
                         <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                          {formatTime(stats.durationSec)}
+                          {formatTime(
+                            stats.durationSec > 0
+                              ? Math.max(1, Math.round(stats.durationSec))
+                              : 0,
+                          )}
                         </span>
                       )}
                       {speakerOrder.length > 1 && (

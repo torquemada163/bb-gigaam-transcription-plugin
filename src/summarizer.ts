@@ -69,6 +69,7 @@ export function buildSummaryPrompt(input: {
 
   return [
     "You are an expert meeting analyst. Analyze the following speaker-diarized transcript and return ONLY a valid JSON object (no markdown fences, no commentary before or after).",
+    "IMPORTANT: This is a single-turn automated JSON extraction task. Do NOT call tools, inspect files, or follow workspace/AGENTS.md/MEMORY.md workflows. Keep internal reasoning brief and output ONLY the final valid JSON object directly.",
     langInstruction,
     "",
     "Strict requirements:",
@@ -140,6 +141,8 @@ export function parseSummaryJson(rawText: string): SummaryResult {
   };
 }
 
+const SUMMARY_TIMEOUT_MS = 600_000; // 10 minutes — accommodates long meetings and reasoning models
+
 async function summarizeViaOpenAiCompatible(
   prompt: string,
   settings: SttSettingsValues,
@@ -169,9 +172,15 @@ async function summarizeViaOpenAiCompatible(
     headers.authorization = `Bearer ${settings.summaryApiKey.trim()}`;
   }
 
+  const combinedSignal =
+    typeof AbortSignal.any === "function" &&
+    typeof AbortSignal.timeout === "function"
+      ? AbortSignal.any([signal, AbortSignal.timeout(SUMMARY_TIMEOUT_MS)])
+      : signal;
+
   const response = await fetch(endpoint, {
     method: "POST",
-    signal,
+    signal: combinedSignal,
     headers,
     body: JSON.stringify({
       model,
@@ -243,11 +252,25 @@ async function summarizeViaBbHiddenThread(
   signal.addEventListener("abort", onAbort, { once: true });
 
   try {
-    await bb.sdk.threads.wait({
-      threadId,
-      status: "idle",
-      timeoutMs: 180_000,
-    } as Parameters<typeof bb.sdk.threads.wait>[0]);
+    try {
+      await bb.sdk.threads.wait({
+        threadId,
+        status: "idle",
+        timeoutMs: SUMMARY_TIMEOUT_MS,
+        signal,
+      } as Parameters<typeof bb.sdk.threads.wait>[0]);
+    } catch (waitErr) {
+      const msg = waitErr instanceof Error ? waitErr.message : String(waitErr);
+      if (/timed out/i.test(msg)) {
+        const providerHint = settings.summaryBbProvider.trim()
+          ? `provider "${settings.summaryBbProvider.trim()}"`
+          : "the default BB provider";
+        throw new Error(
+          `Timed out after ${Math.round(SUMMARY_TIMEOUT_MS / 60_000)} minutes waiting for summary thread ${threadId} (${providerHint}). Try selecting a faster BB provider or non-reasoning model in Settings → Plugins → STT Center.`,
+        );
+      }
+      throw waitErr;
+    }
 
     const out = await bb.sdk.threads.output({ threadId });
     const text =

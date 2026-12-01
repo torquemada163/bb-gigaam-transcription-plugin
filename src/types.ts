@@ -67,6 +67,16 @@ export const jobStatusSchema = z.enum([
 ]);
 export type JobStatus = z.infer<typeof jobStatusSchema>;
 
+export const linkedTranscriptionRefSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  meetingDate: z.string(),
+  status: transcriptionStatusSchema,
+});
+export type LinkedTranscriptionRef = z.infer<
+  typeof linkedTranscriptionRefSchema
+>;
+
 export const recordingSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -79,6 +89,7 @@ export const recordingSchema = z.object({
   notes: z.string(),
   createdAt: z.string(),
   transcriptionCount: z.number().int().nonnegative().optional(),
+  linkedTranscriptions: z.array(linkedTranscriptionRefSchema).optional(),
   fileExists: z.boolean().optional(),
 });
 export type Recording = z.infer<typeof recordingSchema>;
@@ -113,6 +124,8 @@ export const transcriptionSummarySchema = z.object({
   id: z.string(),
   recordingId: z.string().nullable(),
   recordingTitle: z.string().nullable(),
+  recordingFilename: z.string().nullable().optional(),
+  recordingSizeBytes: z.number().int().nonnegative().nullable().optional(),
   recordingExists: z.boolean(),
   title: z.string(),
   meetingDate: z.string(),

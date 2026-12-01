@@ -33,6 +33,7 @@ import {
   STT_REALTIME_CHANNEL,
   type Recording,
   type SttRealtimeEvent,
+  type TranscriptionListItem,
 } from "./src/types.ts";
 
 export { sttRpcContract };
@@ -142,6 +143,23 @@ export default async function plugin(bb: BbPluginApi) {
     return {
       ...rec,
       fileExists: storage.fileExists(rec.storedFilename, configuredDir),
+    };
+  }
+
+  function hydrateTranscription<T extends TranscriptionListItem>(
+    tr: T,
+    configuredDir: string,
+  ): T {
+    if (!tr.recordingId) {
+      return { ...tr, recordingExists: false };
+    }
+    const rec = repo.getRecording(tr.recordingId);
+    const existsOnDisk = Boolean(
+      rec && storage.fileExists(rec.storedFilename, configuredDir),
+    );
+    return {
+      ...tr,
+      recordingExists: existsOnDisk,
     };
   }
 
@@ -303,6 +321,9 @@ export default async function plugin(bb: BbPluginApi) {
         if (!tr) {
           throw new Error(`Transcription ${transcriptionId} not found`);
         }
+        repo.updateTranscription(transcriptionId, {
+          errorMessage: null,
+        });
         updateProgress(
           "summary",
           30,
@@ -357,6 +378,10 @@ export default async function plugin(bb: BbPluginApi) {
         repo.updateTranscription(job.targetId, {
           status: isCancelled ? "cancelled" : "failed",
           errorMessage: isCancelled ? null : errMsg,
+        });
+      } else if (job.kind === "summarize" && job.targetId && !isCancelled) {
+        repo.updateTranscription(job.targetId, {
+          errorMessage: `Summary failed: ${errMsg}`,
         });
       }
 
@@ -785,13 +810,16 @@ export default async function plugin(bb: BbPluginApi) {
       return { deleted: true, referencedCount: refCount };
     },
 
-    listTranscriptions({ query, status, limit }) {
+    async listTranscriptions({ query, status, limit }) {
+      const settings = await readSettings();
       return {
-        transcriptions: repo.listTranscriptions({ query, status, limit }),
+        transcriptions: repo
+          .listTranscriptions({ query, status, limit })
+          .map((item) => hydrateTranscription(item, settings.storageDir)),
       };
     },
 
-    getTranscription({ id }) {
+    async getTranscription({ id }) {
       const tr = repo.getTranscription(id);
       if (!tr) {
         throw new experimental_PluginRpcRefusal({
@@ -799,7 +827,8 @@ export default async function plugin(bb: BbPluginApi) {
           message: `Transcription ${id} not found`,
         });
       }
-      return tr;
+      const settings = await readSettings();
+      return hydrateTranscription(tr, settings.storageDir);
     },
 
     async createTranscription({

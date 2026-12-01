@@ -209,6 +209,69 @@ describe("SttRepository", () => {
       cleanup();
     }
   });
+
+  it("exposes linkedTranscriptions on recordings and preserves duration after recording deletion", () => {
+    const { repo, cleanup } = createTestRepo();
+    try {
+      const recUsed = repo.createRecording({
+        title: "Daily sync audio",
+        originalFilename: "daily.aac",
+        storedFilename: "daily.aac",
+        mimeType: "audio/aac",
+        sizeBytes: 2_000_000,
+        durationSec: 120.5,
+        sha256: "hash_used",
+      });
+      const recUnused = repo.createRecording({
+        title: "Unused memo",
+        originalFilename: "memo.aac",
+        storedFilename: "memo.aac",
+        mimeType: "audio/aac",
+        sizeBytes: 500_000,
+        durationSec: 30,
+        sha256: "hash_unused",
+      });
+
+      const tr = repo.createTranscription({
+        recordingId: recUsed.id,
+        title: "Ops daily",
+        meetingDate: "2026-12-01",
+        status: "completed",
+      });
+      repo.replaceSegments(tr.id, [
+        { speakerId: "SPEAKER_00", startSec: 0, endSec: 45.2, text: "Привет." },
+        { speakerId: "SPEAKER_01", startSec: 46, endSec: 118.4, text: "Готово." },
+      ]);
+
+      const recs = repo.listRecordings();
+      const usedRow = recs.find((r) => r.id === recUsed.id)!;
+      const unusedRow = recs.find((r) => r.id === recUnused.id)!;
+      assert.equal(usedRow.transcriptionCount, 1);
+      assert.equal(usedRow.linkedTranscriptions?.length, 1);
+      assert.equal(usedRow.linkedTranscriptions?.[0].id, tr.id);
+      assert.equal(usedRow.linkedTranscriptions?.[0].title, "Ops daily");
+      assert.equal(unusedRow.transcriptionCount, 0);
+      assert.deepEqual(unusedRow.linkedTranscriptions, []);
+
+      const beforeDelete = repo.getTranscription(tr.id)!;
+      assert.equal(beforeDelete.recordingExists, true);
+      assert.equal(beforeDelete.recordingFilename, "daily.aac");
+      assert.equal(beforeDelete.recordingSizeBytes, 2_000_000);
+      assert.equal(beforeDelete.durationSec, 120.5);
+
+      // Deleting the recording keeps transcript text and falls back duration to max segment endSec
+      repo.deleteRecording(recUsed.id);
+      const afterDelete = repo.getTranscription(tr.id)!;
+      assert.equal(afterDelete.recordingId, null);
+      assert.equal(afterDelete.recordingExists, false);
+      assert.equal(afterDelete.recordingFilename, null);
+      assert.equal(afterDelete.recordingSizeBytes, null);
+      assert.equal(afterDelete.durationSec, 118.4);
+      assert.equal(afterDelete.segments.length, 2);
+    } finally {
+      cleanup();
+    }
+  });
 });
 
 describe("RecordingStorage", () => {

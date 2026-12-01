@@ -66,6 +66,38 @@ class TestSttWorker(unittest.TestCase):
             ["SPEAKER_00", "SPEAKER_01", "SPEAKER_00"],
         )
 
+    def test_clean_intervals_and_centroid_cluster_refinement(self) -> None:
+        turns = [
+            # SPEAKER_00 and SPEAKER_01 are the same person (high cosine ~0.95)
+            {"speaker": "SPEAKER_00", "start": 0.0, "end": 25.0},
+            {"speaker": "SPEAKER_01", "start": 30.0, "end": 50.0},
+            # SPEAKER_02 is a distinct speaker (orthogonal)
+            {"speaker": "SPEAKER_02", "start": 20.0, "end": 42.0},
+            # SPEAKER_03 is a minor fragment (<15s) moderately close (~0.66) to SPEAKER_02
+            {"speaker": "SPEAKER_03", "start": 55.0, "end": 62.0},
+            # SPEAKER_04 is a stray 0.8s 'Mm-hmm' right after SPEAKER_01 (which merges into SPEAKER_00)
+            {"speaker": "SPEAKER_04", "start": 50.4, "end": 51.2},
+        ]
+        # Clean interval for turn 0 [0, 25] overlapped by turn 2 [20, 42] should be [0, 20]
+        clean0 = stt_worker.compute_clean_intervals(turns, 0)
+        self.assertEqual(clean0, [(0.0, 20.0)])
+
+        centroids = {
+            "SPEAKER_00": [1.0, 0.0, 0.0],
+            "SPEAKER_01": [0.95, 0.31, 0.0],  # cos ~0.95 with SPEAKER_00 -> Pass 1 merge
+            "SPEAKER_02": [0.0, 1.0, 0.0],    # distinct speaker
+            "SPEAKER_03": [0.0, 0.66, 0.75],  # minor (<15s), cos=0.66 with SPEAKER_02 -> Pass 2 absorb
+            # SPEAKER_04 has no clean embedding -> Pass 3 temporal reassignment to SPEAKER_00
+        }
+        refined = stt_worker.merge_speaker_clusters_from_centroids(turns, centroids)
+        unique_speakers = {t["speaker"] for t in refined}
+        self.assertEqual(unique_speakers, {"SPEAKER_00", "SPEAKER_02"})
+        # Turn 1 (SPEAKER_01) and Turn 4 (SPEAKER_04) merged into SPEAKER_00
+        self.assertEqual(refined[1]["speaker"], "SPEAKER_00")
+        self.assertEqual(refined[4]["speaker"], "SPEAKER_00")
+        # Turn 3 (SPEAKER_03) absorbed into SPEAKER_02
+        self.assertEqual(refined[3]["speaker"], "SPEAKER_02")
+
     def test_probe_and_doctor_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             wav_path = Path(tmp) / "tone.wav"

@@ -480,6 +480,33 @@ function SttCenterPage({ subPath }: { subPath: string }) {
                               >
                                 {t(statusLabelKey[item.status] ?? "statusCompleted")}
                               </span>
+                              <span
+                                className={cn(
+                                  "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium",
+                                  item.recordingExists
+                                    ? "border-blue-500/25 bg-blue-500/10 text-blue-700 dark:text-blue-300"
+                                    : item.recordingId
+                                      ? "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                                      : "border-border bg-muted/50 text-muted-foreground",
+                                )}
+                                title={
+                                  item.recordingExists && item.recordingFilename
+                                    ? item.recordingSizeBytes
+                                      ? `${item.recordingFilename} (${formatBytes(item.recordingSizeBytes)})`
+                                      : item.recordingFilename
+                                    : undefined
+                                }
+                              >
+                                <Icon
+                                  name={item.recordingExists ? "Mic" : "FileText"}
+                                  className="size-3"
+                                />
+                                {item.recordingExists
+                                  ? t("audioAttachedBadge")
+                                  : item.recordingId
+                                    ? t("audioFileMissingOnDiskBadge")
+                                    : t("audioMissingBadge")}
+                              </span>
                             </div>
                             <div className="mt-1 flex flex-wrap items-center gap-2.5 text-xs text-muted-foreground">
                               <span>{item.meetingDate}</span>
@@ -632,22 +659,45 @@ function SttCenterPage({ subPath }: { subPath: string }) {
                 {recordings.map((rec) => {
                   const isPlaying = playingRecordingId === rec.id;
                   const audioUrl = `/api/v1/plugins/${encodeURIComponent(pluginId)}/http/audio?recordingId=${encodeURIComponent(rec.id)}`;
+                  const linked = rec.linkedTranscriptions ?? [];
+                  const linkedCount = linked.length || (rec.transcriptionCount ?? 0);
+                  const isUsed = linkedCount > 0;
                   return (
                     <Card key={rec.id}>
                       <CardContent className="space-y-2.5 py-3">
                         <div className="flex flex-wrap items-center justify-between gap-3">
                           <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
                               <span className="truncate font-medium text-foreground">
                                 {rec.title}
                               </span>
+                              <span
+                                className={cn(
+                                  "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium",
+                                  isUsed
+                                    ? "border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                                    : "border-border bg-muted/50 text-muted-foreground",
+                                )}
+                              >
+                                <Icon
+                                  name={isUsed ? "Check" : "Clock"}
+                                  className="size-3"
+                                />
+                                {isUsed
+                                  ? linkedCount > 1
+                                    ? t("recordingUsedCountBadge", {
+                                        count: linkedCount,
+                                      })
+                                    : t("recordingUsedBadge")
+                                  : t("recordingUnusedBadge")}
+                              </span>
                               {rec.fileExists === false && (
-                                <span className="rounded bg-destructive/15 px-1.5 py-0.5 text-[11px] text-destructive">
+                                <span className="rounded-full border border-destructive/30 bg-destructive/15 px-2 py-0.5 text-[11px] font-medium text-destructive">
                                   {t("fileMissing")}
                                 </span>
                               )}
                             </div>
-                            <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                            <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                               <span className="font-mono">
                                 {rec.originalFilename}
                               </span>
@@ -655,13 +705,30 @@ function SttCenterPage({ subPath }: { subPath: string }) {
                               <span>{formatBytes(rec.sizeBytes)}</span>
                               <span>•</span>
                               <span>{formatTime(rec.durationSec)}</span>
-                              <span>•</span>
-                              <span>
-                                {t("linkedTranscriptions", {
-                                  count: rec.transcriptionCount ?? 0,
-                                })}
-                              </span>
                             </div>
+                            {linked.length > 0 && (
+                              <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs">
+                                <span className="text-muted-foreground">
+                                  {t("recordingUsedInLabel")}
+                                </span>
+                                {linked.map((trRef) => (
+                                  <button
+                                    key={trRef.id}
+                                    type="button"
+                                    onClick={() => openTranscription(trRef.id)}
+                                    className="inline-flex items-center gap-1 rounded-md border border-border bg-muted/40 px-2 py-0.5 text-xs font-medium text-foreground transition-colors hover:border-primary/40 hover:bg-primary/10 hover:text-primary"
+                                  >
+                                    <Icon name="FileText" className="size-3" />
+                                    <span className="max-w-56 truncate">
+                                      {trRef.title}
+                                    </span>
+                                    <span className="text-[11px] text-muted-foreground">
+                                      ({trRef.meetingDate})
+                                    </span>
+                                  </button>
+                                ))}
+                              </div>
+                            )}
                             {rec.notes && (
                               <p className="mt-1 text-xs text-muted-foreground">
                                 {rec.notes}

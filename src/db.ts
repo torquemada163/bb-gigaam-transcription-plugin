@@ -5,6 +5,7 @@ import type {
   CommitmentKind,
   JobKind,
   JobStatus,
+  LinkedTranscriptionRef,
   Recording,
   Segment,
   SttJob,
@@ -246,8 +247,11 @@ interface TranscriptionRow {
   id: string;
   recording_id: string | null;
   recording_title: string | null;
+  recording_original_filename: string | null;
   recording_stored_filename: string | null;
+  recording_size_bytes: number | null;
   recording_duration_sec: number | null;
+  segments_max_end_sec: number | null;
   title: string;
   meeting_date: string;
   status: string;
@@ -404,7 +408,45 @@ export class SttRepository {
             )
             .all()
     ) as RecordingRow[];
-    return rows.map((row) => this.mapRecording(row));
+    const recordings = rows.map((row) => this.mapRecording(row));
+    if (recordings.length === 0) return recordings;
+
+    const placeholders = recordings.map(() => "?").join(", ");
+    const linkRows = this.db
+      .prepare(
+        `SELECT id, recording_id, title, meeting_date, status
+         FROM transcriptions
+         WHERE recording_id IN (${placeholders})
+         ORDER BY meeting_date DESC, created_at DESC`,
+      )
+      .all(...recordings.map((r) => r.id)) as Array<{
+      id: string;
+      recording_id: string;
+      title: string;
+      meeting_date: string;
+      status: string;
+    }>;
+
+    const byRecId = new Map<string, LinkedTranscriptionRef[]>();
+    for (const lr of linkRows) {
+      const list = byRecId.get(lr.recording_id) ?? [];
+      list.push({
+        id: lr.id,
+        title: lr.title,
+        meetingDate: lr.meeting_date,
+        status: lr.status as TranscriptionStatus,
+      });
+      byRecId.set(lr.recording_id, list);
+    }
+
+    return recordings.map((rec) => {
+      const linked = byRecId.get(rec.id) ?? [];
+      return {
+        ...rec,
+        transcriptionCount: linked.length,
+        linkedTranscriptions: linked,
+      };
+    });
   }
 
   updateRecording(
@@ -510,8 +552,11 @@ export class SttRepository {
       .prepare(
         `SELECT t.*,
                 r.title AS recording_title,
+                r.original_filename AS recording_original_filename,
                 r.stored_filename AS recording_stored_filename,
+                r.size_bytes AS recording_size_bytes,
                 r.duration_sec AS recording_duration_sec,
+                (SELECT MAX(s.end_sec) FROM segments s WHERE s.transcription_id = t.id) AS segments_max_end_sec,
                 (SELECT COUNT(*) FROM segments s WHERE s.transcription_id = t.id) AS segment_count,
                 (SELECT COUNT(*) FROM commitments c WHERE c.transcription_id = t.id) AS commitment_count,
                 (SELECT COUNT(*) FROM commitments c WHERE c.transcription_id = t.id AND c.done = 0) AS open_commitment_count,
@@ -533,8 +578,11 @@ export class SttRepository {
       .prepare(
         `SELECT t.*,
                 r.title AS recording_title,
+                r.original_filename AS recording_original_filename,
                 r.stored_filename AS recording_stored_filename,
+                r.size_bytes AS recording_size_bytes,
                 r.duration_sec AS recording_duration_sec,
+                (SELECT MAX(s.end_sec) FROM segments s WHERE s.transcription_id = t.id) AS segments_max_end_sec,
                 (SELECT COUNT(*) FROM segments s WHERE s.transcription_id = t.id) AS segment_count,
                 (SELECT COUNT(*) FROM commitments c WHERE c.transcription_id = t.id) AS commitment_count,
                 (SELECT COUNT(*) FROM commitments c WHERE c.transcription_id = t.id AND c.done = 0) AS open_commitment_count,
@@ -1178,6 +1226,8 @@ export class SttRepository {
       id: row.id,
       recordingId: row.recording_id,
       recordingTitle: row.recording_title,
+      recordingFilename: row.recording_original_filename ?? null,
+      recordingSizeBytes: row.recording_size_bytes ?? null,
       recordingExists: Boolean(row.recording_id && row.recording_stored_filename),
       title: row.title,
       meetingDate: row.meeting_date,
@@ -1193,7 +1243,7 @@ export class SttRepository {
       segmentCount: row.segment_count ?? 0,
       commitmentCount: row.commitment_count ?? 0,
       openCommitmentCount: row.open_commitment_count ?? 0,
-      durationSec: row.recording_duration_sec ?? null,
+      durationSec: row.recording_duration_sec ?? row.segments_max_end_sec ?? null,
       activeJobStage: row.active_job_stage ?? null,
       activeJobProgress: row.active_job_progress ?? null,
       createdAt: row.created_at,
