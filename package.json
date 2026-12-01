@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-stt-center",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Local speech-to-text, speaker diarization (GigaAM-v4), and meeting summary center for bb",
   "license": "MIT",
   "repository": {

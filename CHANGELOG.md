@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## 0.2.0 — 2026-12-01
+
+### Diarization & transcription improvements
+
+- Added three-pass clean-speech speaker cluster refinement (`refine_sherpa_speakers` / `merge_speaker_clusters_from_centroids`) in `python/stt_worker.py` for auto-detected `sherpa-onnx` runs: recomputes weighted `NeMo TitaNet Large` centroids strictly from non-overlapping intervals, merges split duplicate clusters (`cos >= 0.72`), absorbs short fragment clusters (`< 15 s`), and reassigns stray micro-fragments (`< 2.5 s`). Dramatically improves speaker counts on meetings with frequent interruptions/cross-talk (e.g. `22 → 13` on a 26.5-minute 13-person standup, while preserving `10 → 10` on clean meetings).
+- Upgraded the **Re-transcribe** button in the transcription detail view to open an inline options bar allowing you to set or clear the expected speaker count (`1–30` or Auto) and toggle summary generation before restarting.
+- Rounded non-zero speaker durations under 1 second up to `00:01` so active speakers never display `00:00`.
+
+### Summary reliability
+
+- Increased meeting summary timeout from 3 minutes to **10 minutes (`600 s`)** for both BB hidden provider threads and OpenAI-compatible HTTP requests, preventing premature timeouts on long meetings or reasoning models.
+- Added an explicit single-turn JSON extraction directive to the summary prompt so hidden BB agent threads skip workspace tool calls and repository workflows (`AGENTS.md` / `MEMORY.md`) and keep internal reasoning concise.
+- Surface errors and live progress bars consistently when running **Regenerate summary**, and include an actionable timeout hint suggesting a faster BB provider/model in **Settings → Plugins → STT Center**.
+
+### Recordings & audio-file visibility
+
+- Added clear usage badges (**Transcribed** / **Used in N transcripts** / **Not transcribed**) and clickable linked-transcription chips to each item in **Recordings** so you can immediately see which files have already been transcribed and jump straight to their transcripts.
+- Added explicit audio-file status badges (**Audio file** / **No audio file** / **Audio missing on disk**) to both the **Transcriptions** list and the transcription detail header, verified against real files on disk.
+- Added filename, size, and a **Delete audio file** action inside the transcription audio player card so you can free disk space after transcription while preserving transcript text, duration, summary, and agreements.
+
 ## 0.1.0 — 2026-11-29
 
 ### Initial release
